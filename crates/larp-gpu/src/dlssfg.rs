@@ -871,6 +871,7 @@ pub(crate) fn submitted(lists: &[This]) {
         // A dispatch no present took: its reset still counts.
         carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
         *submitted = Some(inputs);
+        VR_SERIAL.fetch_add(1, Relaxed);
     });
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
@@ -996,31 +997,72 @@ pub(crate) struct VrInputs {
     pub(crate) far: f32,
     pub(crate) fov: f32,
     pub(crate) depth_inverted: bool,
+    /// Which dispatch they are of: the same number again is the same frame's.
+    pub(crate) serial: u64,
     /// The share of the copies, held until the list that reads them has run.
     pub(crate) hold: Box<dyn std::any::Any + Send>,
 }
 
+/// What [`peek_for_vr`] gives of a dispatch the generator has taken (FSR's
+/// presents show the headset's pictures after it): kept until the next one.
+#[derive(Clone)]
+struct VrKept {
+    copies: Arc<InputCopies>,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+    serial: u64,
+}
+
+static VR_KEPT: Mutex<Option<VrKept>> = Mutex::new(None);
+/// Counts the dispatches submitted: which one a peek saw.
+static VR_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// The generator takes the frame's inputs: VR stereo reads them after it.
+fn keep_for_vr(inputs: Option<&Inputs>) {
+    if !crate::vr::stereo() {
+        return;
+    }
+    *held(&VR_KEPT) = inputs.map(|i| VrKept {
+        copies: i.copies.clone(),
+        render: i.render,
+        planes: i.planes,
+        fov: i.fov,
+        depth_inverted: i.depth_inverted,
+        serial: VR_SERIAL.load(Relaxed),
+    });
+}
+
 /// The last submitted depth and its projection, read and left in place (for
-/// Frame Warp or a generator at the same present). The error says why not.
+/// Frame Warp or a generator at the same present); after FSR's generator
+/// took them, what it took. The error says why not.
 pub(crate) fn peek_for_vr() -> Result<VrInputs, &'static str> {
-    let submitted = held(&SUBMITTED);
-    let i = match submitted.as_ref() {
-        None => return Err("no upscaler dispatch submitted since the last taker"),
+    let kept = match held(&SUBMITTED).as_ref() {
         Some(None) => return Err("the upscaler dispatch or its depth copy was missed"),
-        Some(Some(i)) => i,
+        Some(Some(i)) => VrKept {
+            copies: i.copies.clone(),
+            render: i.render,
+            planes: i.planes,
+            fov: i.fov,
+            depth_inverted: i.depth_inverted,
+            serial: VR_SERIAL.load(Relaxed),
+        },
+        None => held(&VR_KEPT).clone().ok_or("no upscaler dispatch submitted since the last taker")?,
     };
-    let (near, far) = (i.planes[0].min(i.planes[1]), i.planes[0].max(i.planes[1]));
-    if !(near > 0.0 && far > near && i.fov > 0.01 && i.fov < 3.1 && i.render[0] > 0 && i.render[1] > 0) {
+    let (near, far) = (kept.planes[0].min(kept.planes[1]), kept.planes[0].max(kept.planes[1]));
+    if !(near > 0.0 && far > near && kept.fov > 0.01 && kept.fov < 3.1 && kept.render[0] > 0 && kept.render[1] > 0) {
         return Err("the dispatch's planes or field of view are not a projection");
     }
     Ok(VrInputs {
-        depth: i.copies.depth.clone(),
-        render: i.render,
+        depth: kept.copies.depth.clone(),
+        render: kept.render,
         near,
         far,
-        fov: i.fov,
-        depth_inverted: i.depth_inverted,
-        hold: Box::new(i.copies.clone()),
+        fov: kept.fov,
+        depth_inverted: kept.depth_inverted,
+        serial: kept.serial,
+        hold: Box::new(kept.copies),
     })
 }
 
@@ -1365,6 +1407,7 @@ impl Presenting {
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let mut vr_taken = None;
+        let mut vr_eyes = None;
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1381,6 +1424,13 @@ impl Presenting {
                 if whole {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
+                    // VR stereo (our fork): the two eye pictures of this picture, the generated
+                    // ones too (with the frame's depth), from the scene now in `back`.
+                    if crate::vr::stereo() {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> = pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)).collect();
+                        vr_eyes = crate::vr::record_eyes(host, list, &back, size, format, &planes);
+                    }
                 }
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1416,6 +1466,9 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if let Some(eyes) = vr_eyes {
+            self.retire(eyes);
         }
         if ran {
             self.present();
@@ -1706,6 +1759,8 @@ pub(crate) fn present(
         p.interval = (p.interval + step) / 2;
     }
     let inputs = take_submitted();
+    // VR stereo (our fork) makes its eye pictures of what is shown from here on with this frame's depth.
+    keep_for_vr(inputs.as_ref());
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);

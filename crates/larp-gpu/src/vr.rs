@@ -1594,7 +1594,14 @@ pub(crate) fn record_eyes(
     let e = guard.as_mut()?;
     // The frame's depth and camera, if the upscaler had them.
     let (inputs, mut why) = match crate::dlssfg::peek_for_vr() {
-        Ok(i) => (Some(i), ""),
+        // The same dispatch seen at many presents is an old one (a menu over nothing new):
+        // frame generation shows up to four pictures to a frame.
+        Ok(i) => {
+            static SEEN: Mutex<(u64, u32)> = Mutex::new((0, 0));
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            *seen = if seen.0 == i.serial { (i.serial, seen.1.saturating_add(1)) } else { (i.serial, 0) };
+            if seen.1 > 6 { (None, "no new upscaler dispatch for some presents") } else { (Some(i), "") }
+        }
         Err(why) => (None, why),
     };
     let depth = inputs.as_ref().and_then(|i| {
