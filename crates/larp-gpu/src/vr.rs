@@ -41,9 +41,26 @@
 //!   (0 to 4; default measured while the head turns, 1 until then).
 //!
 //! Needs `openxr_loader.dll` (Khronos' OpenXR loader) beside `vodka.exe`.
+//!
+//! Stereo (`LARP_VR_STEREO=1`, branch `vr-stereo`): each eye is made from
+//! the HUD-less scene and the depth the upscaler gets (`crate::dlssfg`),
+//! every pixel moved sideways by its parallax with the title's own camera
+//! (depth-image-based rendering; the scene is not drawn twice). The HUD
+//! planes go on each eye unshifted. Both eyes share one swapchain twice as
+//! wide. Shown as a 3D cinema screen (`LARP_VR_STEREO_LAYER=screen`, the
+//! default: two quads, one per eye) or as a projection layer at the game's
+//! field of view (`projection`, only with head-look: the picture's own
+//! orientation, each eye half an eye distance to its side). With head-look
+//! and quads, what is `LARP_VR_WORLD_DISTANCE` away in the game sits on the
+//! quad, which makes the depth true to scale. See `DESIGN-stereo-v1.md`.
+//! - `LARP_VR_IPD` eye distance in metres (default: the headset's, else 0.064).
+//! - `LARP_VR_STEREO_SCALE` game units per metre (default 1.0).
+//! - `LARP_VR_STEREO_CONVERGENCE` screen mode: the game distance (metres)
+//!   that sits on the screen (default 4.0).
+//! - `LARP_VR_STEREO_MAX` the most parallax, a share of the width (default 0.04).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -69,6 +86,34 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| env_on("LARP_VR"))
 }
 
+/// Whether each eye gets its own picture (`LARP_VR=1` and `LARP_VR_STEREO=1`).
+pub(crate) fn stereo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled() && env_on("LARP_VR_STEREO");
+        if on {
+            tracing::info!(layer = ?layer(), "vr: stereo on");
+        }
+        on
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    /// Two quads at the screen's place, one per eye: a 3D cinema.
+    Screen,
+    /// A projection layer at the game's field of view and the head's pose.
+    Projection,
+}
+
+fn layer() -> Layer {
+    static LAYER: OnceLock<Layer> = OnceLock::new();
+    *LAYER.get_or_init(|| match std::env::var("LARP_VR_STEREO_LAYER").map(|v| v.trim().to_ascii_lowercase()) {
+        Ok(v) if v == "projection" || v == "proj" => Layer::Projection,
+        _ => Layer::Screen,
+    })
+}
+
 /// Said once when frame generation presents and the headset gets nothing.
 pub(crate) fn note_frame_generation() {
     // FSR's presents copy to the headset themselves.
@@ -86,6 +131,7 @@ Texture2D<float4> picture : register(t0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint mode;
+    int origin_x;
 };
 float4 corner(uint i : SV_VertexID) : SV_Position {
     float2 uv = float2(float(i & 1), float(i >> 1)) * 2.0;
@@ -102,7 +148,7 @@ float3 pq_to_nits(float3 e) {
     return 10000.0 * pow(num / den, 1.0 / 0.1593017578125);
 }
 float4 texel(float4 at : SV_Position) : SV_Target {
-    float4 col = picture.Load(int3(int2(at.xy), 0));
+    float4 col = picture.Load(int3(int2(at.xy) - int2(origin_x, 0), 0));
     float3 lin;
     if (mode == 1u) {
         // HDR10: PQ, BT.2020 primaries; paper white maps to 1.0.
@@ -128,8 +174,10 @@ float4 texel(float4 at : SV_Position) : SV_Target {
 struct Screen {
     swapchain: xr::Swapchain<xr::D3D12>,
     images: Vec<ID3D12Resource>,
+    /// One eye's size; the swapchain is `eyes` times as wide.
     width: u32,
     height: u32,
+    eyes: u32,
     /// The back buffer's format (`mirror` has it).
     source: DXGI_FORMAT,
     /// A copy of the back buffer that shaders can read.
@@ -150,6 +198,9 @@ struct Vr {
     /// The swapchain's format (an sRGB one).
     format: DXGI_FORMAT,
     root: ID3D12RootSignature,
+    space: xr::Space,
+    /// The eyes' distance as the runtime last located them (stereo only).
+    ipd: AtomicU32,
     screen: Mutex<Option<Screen>>,
     /// An image of the current screen has been released: the loop may show it.
     shown: AtomicBool,
@@ -253,6 +304,8 @@ fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> anyhow::Result<Ar
         session,
         format,
         root,
+        space,
+        ipd: AtomicU32::new(0),
         screen: Mutex::new(None),
         shown: AtomicBool::new(false),
         running: AtomicBool::new(false),
@@ -262,7 +315,7 @@ fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> anyhow::Result<Ar
     });
     let looped = vr.clone();
     std::thread::Builder::new().name("vr frames".into()).spawn(move || {
-        if let Err(e) = frames(&looped, instance, waiter, stream, space, head) {
+        if let Err(e) = frames(&looped, instance, waiter, stream, head) {
             tracing::warn!(error = %e, "vr: the headset's frame loop ended");
         }
         looped.ended.store(true, Ordering::Release);
@@ -279,10 +332,10 @@ fn frames(
     instance: xr::Instance,
     mut waiter: xr::FrameWaiter,
     mut stream: xr::FrameStream<xr::D3D12>,
-    space: xr::Space,
     head: xr::Space,
 ) -> anyhow::Result<()> {
-    let world_distance = env_f32("LARP_VR_WORLD_DISTANCE", 10.0).max(0.5);
+    let space = &vr.space;
+    let world_distance = world_distance();
     let fov_scale = env_f32("LARP_VR_FOV_SCALE", 1.0).clamp(0.2, 3.0);
     let mut key_was = false;
     let distance = env_f32("LARP_VR_DISTANCE", 3.0).max(0.3);
@@ -326,9 +379,23 @@ fn frames(
         if let Some(input) = input.as_mut() {
             input.sync(&instance, &vr.session);
         }
+        // The eyes' distance, for stereo.
+        if stereo() {
+            match vr.session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, frame.predicted_display_time, space) {
+                Ok((flags, views)) if views.len() >= 2 && flags.contains(xr::ViewStateFlags::POSITION_VALID) => {
+                    let (a, b) = (views[0].pose.position, views[1].pose.position);
+                    let ipd = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt();
+                    if ipd.is_finite() && (0.04..0.09).contains(&ipd) {
+                        vr.ipd.store(ipd.to_bits(), Ordering::Relaxed);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!(error = %e, "vr: eyes not located"),
+            }
+        }
         // The head, for the title's look and for where the picture sits.
         let mut eye = [0.0f32; 3];
-        if let Ok(at) = head.locate(&space, frame.predicted_display_time)
+        if let Ok(at) = head.locate(space, frame.predicted_display_time)
             && at.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
         {
             let q = at.pose.orientation;
@@ -351,6 +418,8 @@ fn frames(
         match screen.as_ref() {
             Some(s) if frame.should_render && vr.shown.load(Ordering::Acquire) => {
                 let place = *vr.place.lock().unwrap_or_else(|e| e.into_inner());
+                // With head-look: the picture's own orientation and field of view, for a projection layer.
+                let mut world: Option<(xr::Quaternionf, xr::Fovf)> = None;
                 let (pose, width_m, height_m) = match place {
                     Place::World { yaw, pitch, fov, aspect } => {
                         let (sy, cy) = (yaw * 0.5).sin_cos();
@@ -358,9 +427,15 @@ fn frames(
                         // Forward of yaw then pitch: (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch).
                         let dir = [-yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()];
                         let h = 2.0 * world_distance * (fov * 0.5).tan() * fov_scale;
+                        let orientation = xr::Quaternionf { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp };
+                        let (v, across) = ((fov * 0.5).tan() * fov_scale, (fov * 0.5).tan() * fov_scale * aspect);
+                        world = Some((
+                            orientation,
+                            xr::Fovf { angle_left: -across.atan(), angle_right: across.atan(), angle_up: v.atan(), angle_down: -v.atan() },
+                        ));
                         (
                             xr::Posef {
-                                orientation: xr::Quaternionf { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp },
+                                orientation,
                                 position: xr::Vector3f {
                                     x: eye[0] + dir[0] * world_distance,
                                     y: eye[1] + dir[1] * world_distance,
@@ -383,18 +458,45 @@ fn frames(
                         )
                     }
                 };
-                let quad = xr::CompositionLayerQuad::new()
-                    .space(&space)
-                    .eye_visibility(xr::EyeVisibility::BOTH)
-                    .sub_image(
-                        xr::SwapchainSubImage::new().swapchain(&s.swapchain).image_rect(xr::Rect2Di {
-                            offset: xr::Offset2Di { x: 0, y: 0 },
-                            extent: xr::Extent2Di { width: s.width as i32, height: s.height as i32 },
-                        }),
-                    )
-                    .pose(pose)
-                    .size(xr::Extent2Df { width: width_m, height: height_m });
-                stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&quad])?;
+                let rect = |eye: u32| {
+                    xr::SwapchainSubImage::new().swapchain(&s.swapchain).image_rect(xr::Rect2Di {
+                        offset: xr::Offset2Di { x: (eye * s.width) as i32, y: 0 },
+                        extent: xr::Extent2Di { width: s.width as i32, height: s.height as i32 },
+                    })
+                };
+                let quad = |eye: u32, visibility: xr::EyeVisibility| {
+                    xr::CompositionLayerQuad::new()
+                        .space(space)
+                        .eye_visibility(visibility)
+                        .sub_image(rect(eye))
+                        .pose(pose)
+                        .size(xr::Extent2Df { width: width_m, height: height_m })
+                };
+                if s.eyes == 1 {
+                    let mono = quad(0, xr::EyeVisibility::BOTH);
+                    stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&mono])?;
+                } else if let (Layer::Projection, Some((q, fov))) = (layer(), world) {
+                    // Each eye half an eye distance along the picture's right axis from the head.
+                    let right = [1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y + q.w * q.z), 2.0 * (q.x * q.z - q.w * q.y)];
+                    let half = ipd_metres(Some(vr)) * 0.5;
+                    let at = |side: f32| xr::Posef {
+                        orientation: q,
+                        position: xr::Vector3f {
+                            x: eye[0] + side * half * right[0],
+                            y: eye[1] + side * half * right[1],
+                            z: eye[2] + side * half * right[2],
+                        },
+                    };
+                    let projected = [
+                        xr::CompositionLayerProjectionView::new().pose(at(-1.0)).fov(fov).sub_image(rect(0)),
+                        xr::CompositionLayerProjectionView::new().pose(at(1.0)).fov(fov).sub_image(rect(1)),
+                    ];
+                    let projection = xr::CompositionLayerProjection::new().space(space).views(&projected);
+                    stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&projection])?;
+                } else {
+                    let (left, right) = (quad(0, xr::EyeVisibility::LEFT), quad(1, xr::EyeVisibility::RIGHT));
+                    stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&left, &right])?;
+                }
             }
             _ => stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[])?,
         }
@@ -421,7 +523,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 3 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         },
@@ -476,13 +578,13 @@ fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, format: DXGI_FORM
     }
 }
 
-fn make_screen(vr: &Vr, device: &ID3D12Device, width: u32, height: u32, source: DXGI_FORMAT) -> anyhow::Result<Screen> {
+fn make_screen(vr: &Vr, device: &ID3D12Device, width: u32, height: u32, eyes: u32, source: DXGI_FORMAT) -> anyhow::Result<Screen> {
     let swapchain = vr.session.create_swapchain(&xr::SwapchainCreateInfo {
         create_flags: xr::SwapchainCreateFlags::EMPTY,
         usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
         format: vr.format.0 as u32,
         sample_count: 1,
-        width,
+        width: width * eyes,
         height,
         face_count: 1,
         array_size: 1,
@@ -562,8 +664,8 @@ fn make_screen(vr: &Vr, device: &ID3D12Device, width: u32, height: u32, source: 
             srv.GetCPUDescriptorHandleForHeapStart(),
         );
         let pipeline = pipeline(device, &vr.root, vr.format)?;
-        tracing::info!(width, height, source = source.0, images = images.len(), "vr: headset screen made");
-        Ok(Screen { swapchain, images, width, height, source, mirror, rtvs, rtv_step, srv, pipeline })
+        tracing::info!(width, height, eyes, source = source.0, images = images.len(), "vr: headset screen made");
+        Ok(Screen { swapchain, images, width, height, eyes, source, mirror, rtvs, rtv_step, srv, pipeline })
     }
 }
 
@@ -664,14 +766,17 @@ pub(crate) fn record(
     if !vr.running.load(Ordering::Acquire) {
         return None;
     }
+    let eyes = if stereo() { 2 } else { 1 };
+    // This present's eye pictures, if the stereo pass made them.
+    let fresh = eyes == 2 && FRESH.swap(false, Ordering::AcqRel);
     let mut guard = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(|s| (s.width, s.height, s.source) != (size[0], size[1], format)) {
+    if guard.as_ref().is_some_and(|s| (s.width, s.height, s.eyes, s.source) != (size[0], size[1], eyes, format)) {
         // Another size or format: a new swapchain. The loop shows nothing until it has a picture.
         vr.shown.store(false, Ordering::Release);
         *guard = None;
     }
     if guard.is_none() {
-        match make_screen(&vr, device, size[0], size[1], format) {
+        match make_screen(&vr, device, size[0], size[1], eyes, format) {
             Ok(s) => *guard = Some(s),
             Err(e) => {
                 static ONCE: AtomicBool = AtomicBool::new(false);
@@ -705,33 +810,49 @@ pub(crate) fn record(
     } else {
         0
     };
-    let constants = [crate::hdr::paper_white().max(1.0).to_bits(), mode];
+    let paper = crate::hdr::paper_white().max(1.0).to_bits();
+    let eye_pictures = if fresh { EYES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| (e.heap.clone(), e.gpu(1), e.gpu(2))) } else { None };
     // SAFETY: an open list; our heaps, pipeline and live resources.
     unsafe {
-        list.CopyResource(&s.mirror, back);
-        barrier(list, &s.mirror, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if eye_pictures.is_none() {
+            list.CopyResource(&s.mirror, back);
+            barrier(list, &s.mirror, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
         let target = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: s.rtvs.GetCPUDescriptorHandleForHeapStart().ptr + index * s.rtv_step as usize,
         };
         // Swapchain colour images are in RENDER_TARGET when acquired and must be when released.
-        list.SetDescriptorHeaps(&[Some(s.srv.clone())]);
+        match &eye_pictures {
+            Some((heap, _, _)) => list.SetDescriptorHeaps(&[Some(heap.clone())]),
+            None => list.SetDescriptorHeaps(&[Some(s.srv.clone())]),
+        }
         list.SetGraphicsRootSignature(&vr.root);
         list.SetPipelineState(&s.pipeline);
-        list.SetGraphicsRootDescriptorTable(0, s.srv.GetGPUDescriptorHandleForHeapStart());
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: s.width as f32,
-            Height: s.height as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: s.width as i32, bottom: s.height as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
-        barrier(list, &s.mirror, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        for eye in 0..s.eyes {
+            let picture = match &eye_pictures {
+                Some((_, left, right)) => if eye == 0 { *left } else { *right },
+                None => s.srv.GetGPUDescriptorHandleForHeapStart(),
+            };
+            let x = eye * s.width;
+            let constants = [paper, mode, x];
+            list.SetGraphicsRootDescriptorTable(0, picture);
+            list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: x as f32,
+                TopLeftY: 0.0,
+                Width: s.width as f32,
+                Height: s.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT { left: x as i32, top: 0, right: (x + s.width) as i32, bottom: s.height as i32 }]);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        if eye_pictures.is_none() {
+            barrier(list, &s.mirror, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
     }
     drop(guard);
     let place = place_now(picture);
@@ -739,6 +860,15 @@ pub(crate) fn record(
 }
 
 // ---- Head-look (stage 2) ----
+
+fn world_distance() -> f32 {
+    env_f32("LARP_VR_WORLD_DISTANCE", 10.0).max(0.5)
+}
+
+/// Whether pictures are being placed by head-look (true to scale) rather than on the flat screen.
+fn head_placed() -> bool {
+    LOOK.lock().unwrap_or_else(|e| e.into_inner()).driving
+}
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -1116,3 +1246,487 @@ pub fn head_view() -> Option<[f32; 2]> {
     look.ticks.push_back((head.yaw, turned));
     Some([wrap(head.yaw - look.forward), head.pitch])
 }
+
+// ---------------------------------------------------------------------------
+// Stereo (`LARP_VR_STEREO=1`): two eye pictures from the scene and its depth.
+// ---------------------------------------------------------------------------
+
+/// Set by [`record_eyes`] when this present's eye pictures are made; taken by [`record`].
+static FRESH: AtomicBool = AtomicBool::new(false);
+
+fn ipd_metres(vr: Option<&Vr>) -> f32 {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    if let Some(ipd) = *SET.get_or_init(|| {
+        std::env::var("LARP_VR_IPD").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v < 0.2)
+    }) {
+        return ipd;
+    }
+    let measured = vr.map(|v| f32::from_bits(v.ipd.load(Ordering::Relaxed))).unwrap_or(0.0);
+    if measured > 0.0 { measured } else { 0.064 }
+}
+
+const EYE_SHADER: &str = r#"
+Texture2D<float4> scene : register(t0);
+Texture2D<float> depth : register(t1);
+SamplerState smooth : register(s0);
+cbuffer Params : register(b0) {
+    float2 out_size;
+    float2 depth_size;
+    float parallax;
+    float inv_convergence;
+    float za;
+    float zb;
+    float max_shift;
+    uint has_depth;
+};
+float4 corner(uint i : SV_VertexID) : SV_Position {
+    float2 uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    return float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}
+// One over the distance from the camera (game units) at a point of the
+// picture: 0 at an infinite far plane, more when nearer.
+float nearness_at(float u, float v) {
+    int2 t = int2(clamp(float2(u, v) * depth_size, float2(0.0, 0.0), depth_size - 1.0));
+    float d = depth.Load(int3(t, 0));
+    return clamp((d + za) / zb, 0.0, 1000.0);
+}
+// How far (texture units) a point of that nearness moves sideways for this eye.
+float shift_of(float n) {
+    return clamp(parallax * (n - inv_convergence), -max_shift, max_shift);
+}
+float4 eye(float4 at : SV_Position) : SV_Target {
+    float2 uv = at.xy / out_size;
+    if (has_depth == 0u || max_shift <= 0.0) {
+        return scene.SampleLevel(smooth, uv, 0);
+    }
+    // Gather: the nearest surface along the row that lands on this pixel.
+    const int N = 32;
+    float stepu = 2.0 * max_shift / N;
+    float tolerance = 0.6 * stepu + 1.0 / out_size.x;
+    float best = -1.0;
+    float farthest = 1000.0;
+    [loop] for (int i = 0; i <= N; i++) {
+        float u = uv.x - max_shift + stepu * i;
+        float n = nearness_at(u, uv.y);
+        farthest = min(farthest, n);
+        if (abs(u + shift_of(n) - uv.x) <= tolerance && n > best) {
+            best = n;
+        }
+    }
+    // A hole (behind a near thing) takes the background.
+    float n = best >= 0.0 ? best : farthest;
+    float u = uv.x - shift_of(n);
+    // Settle on the surface: the source point's own nearness, twice.
+    [unroll] for (int j = 0; j < 2; j++) {
+        float nr = nearness_at(u, uv.y);
+        if (abs(nr - n) <= 0.15 * max(n, 1e-4)) {
+            n = nr;
+            u = uv.x - shift_of(n);
+        }
+    }
+    return scene.SampleLevel(smooth, float2(u, uv.y), 0);
+}
+"#;
+
+/// Descriptor slots in [`Eyes::heap`]: the scene, the two eyes, then a ring for the depth copies.
+const SLOT_SCENE: u32 = 0;
+const DEPTH_RING: u32 = 16;
+const SLOT_DEPTH: u32 = 3;
+
+/// The stereo pass's own textures and views, for one output size and format.
+struct Eyes {
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    /// A copy of the HUD-less scene (PIXEL_SHADER_RESOURCE between presents).
+    scene: ID3D12Resource,
+    /// The eye pictures (PIXEL_SHADER_RESOURCE between presents).
+    eyes: [ID3D12Resource; 2],
+    heap: ID3D12DescriptorHeap,
+    step: u32,
+    next_depth: u32,
+    rtvs: ID3D12DescriptorHeap,
+    rtv_step: u32,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 objects are free-threaded; used under the mutex only.
+unsafe impl Send for Eyes {}
+
+static EYES: Mutex<Option<Eyes>> = Mutex::new(None);
+
+impl Eyes {
+    fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: our live heap.
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() }.ptr + (slot * self.step) as usize }
+    }
+
+    fn gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        // SAFETY: our live heap.
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() }.ptr + u64::from(slot * self.step) }
+    }
+
+    fn rtv(&self, eye: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: our live heap.
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { self.rtvs.GetCPUDescriptorHandleForHeapStart() }.ptr + eye * self.rtv_step as usize }
+    }
+}
+
+fn eye_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = [0u32, 1].map(|register| D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: register,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    });
+    let table = |range: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: range },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let params = [
+        table(&ranges[0]),
+        table(&ranges[1]),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 10 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+        MinLOD: 0.0,
+        MaxLOD: 0.0,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    // SAFETY: the description points at live data; the blob is read before it is dropped.
+    unsafe {
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
+fn eye_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::s;
+    let vs = crate::host::compile(EYE_SHADER, s!("corner"), s!("vs_5_1"))?;
+    let ps = crate::host::compile(EYE_SHADER, s!("eye"), s!("ps_5_1"))?;
+    let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+    let mut blending = D3D12_BLEND_DESC::default();
+    blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+    targets[0] = format;
+    // SAFETY: the description points at live data through the call.
+    unsafe {
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            VS: code(&vs[..]),
+            PS: code(&ps[..]),
+            BlendState: blending,
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: targets,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        device.CreateGraphicsPipelineState(&desc)
+    }
+}
+
+fn make_eyes(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> anyhow::Result<Eyes> {
+    let texture = |flags: D3D12_RESOURCE_FLAGS| -> anyhow::Result<ID3D12Resource> {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: flags,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut made,
+            )?;
+        }
+        made.ok_or_else(|| anyhow::anyhow!("no texture"))
+    };
+    let scene = texture(D3D12_RESOURCE_FLAG_NONE)?;
+    let eyes = [texture(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?, texture(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?];
+    let root = eye_root(device)?;
+    let pipeline = eye_pipeline(device, &root, format)?;
+    // SAFETY: plain object creation; views of live resources.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: SLOT_DEPTH + DEPTH_RING,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        let rtvs: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })?;
+        let made = Eyes {
+            size,
+            format,
+            scene,
+            eyes,
+            step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            heap,
+            next_depth: 0,
+            rtv_step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+            rtvs,
+            root,
+            pipeline,
+        };
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        device.CreateShaderResourceView(&made.scene, Some(&view), made.cpu(SLOT_SCENE));
+        for (i, eye) in made.eyes.iter().enumerate() {
+            device.CreateShaderResourceView(eye, Some(&view), made.cpu(1 + i as u32));
+            device.CreateRenderTargetView(eye, None, made.rtv(i));
+        }
+        tracing::info!(width = size[0], height = size[1], format = format.0, "vr: stereo eye pictures made");
+        Ok(made)
+    }
+}
+
+/// The format a depth copy is read in, as the shader wants it.
+fn depth_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        // A fully typed depth-stencil resource cannot be read by a shader.
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        _ => return None,
+    })
+}
+
+/// Records into `list` the two eye pictures of this present: `back` (in
+/// COPY_SOURCE) holds the HUD-less scene, `planes` (readable as shader
+/// resources) the HUD and menus laid over it. What the list reads of ours
+/// is returned, to be held until it has run. `None` leaves the headset on
+/// the mono picture.
+pub(crate) fn record_eyes(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+) -> Option<Box<dyn std::any::Any + Send>> {
+    if !stereo() {
+        return None;
+    }
+    let vr = match &*STATE.lock().unwrap_or_else(|e| e.into_inner()) {
+        State::Ready(vr) if vr.running.load(Ordering::Acquire) => vr.clone(),
+        _ => return None,
+    };
+    let device = &host.device;
+    let mut guard = EYES.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|e| (e.size, e.format) != (size, format)) {
+        *guard = None;
+    }
+    if guard.is_none() {
+        match make_eyes(device, size, format) {
+            Ok(e) => *guard = Some(e),
+            Err(e) => {
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "vr: stereo eye pictures not made (said once)");
+                }
+                return None;
+            }
+        }
+    }
+    let e = guard.as_mut()?;
+    // The frame's depth and camera, if the upscaler had them.
+    let (inputs, mut why) = match crate::dlssfg::peek_for_vr() {
+        Ok(i) => (Some(i), ""),
+        Err(why) => (None, why),
+    };
+    let depth = inputs.as_ref().and_then(|i| {
+        // SAFETY: a live resource.
+        let desc = unsafe { i.depth.GetDesc() };
+        let Some(viewed) = depth_view_format(desc.Format) else {
+            why = "the depth copy's format cannot be read by a shader";
+            tracing::debug!(format = desc.Format.0, "vr: depth format");
+            return None;
+        };
+        let slot = SLOT_DEPTH + e.next_depth;
+        e.next_depth = (e.next_depth + 1) % DEPTH_RING;
+        // SAFETY: a slot of our heap no list in flight still reads (a ring of 16 presents).
+        unsafe {
+            device.CreateShaderResourceView(
+                &i.depth,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: viewed,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                    },
+                }),
+                e.cpu(slot),
+            );
+        }
+        Some((i, slot))
+    });
+    // Parallax terms. Z (game units) = zb / (d + za); an eye `half` metres to the
+    // side sees a point at Z moved by -side * half * scale * sx / (2 Z) of the width.
+    let scale = env_f32("LARP_VR_STEREO_SCALE", 1.0).max(0.0);
+    let convergence = env_f32("LARP_VR_STEREO_CONVERGENCE", 4.0).max(0.1);
+    let max_shift = env_f32("LARP_VR_STEREO_MAX", 0.04).clamp(0.0, 0.2);
+    // With head-look the picture is true to scale: a quad `world_distance` away (what is that far
+    // in the game sits on it), or a projection layer (parallel eyes: nothing sits on it).
+    let inv_convergence = match (head_placed(), layer()) {
+        (true, Layer::Projection) => 0.0,
+        (true, Layer::Screen) => 1.0 / (world_distance() * scale.max(1e-3)),
+        (false, _) => 1.0 / (convergence * scale.max(1e-3)),
+    };
+    let half = ipd_metres(Some(&vr)) * 0.5 * scale;
+    // As `dlssfg::View::of`: depth d = a + b / z over the camera's -z, either way round.
+    let terms = depth.as_ref().map(|(i, _)| {
+        let (near, far) = (i.near, i.far);
+        let aspect = i.render[0] as f32 / i.render[1] as f32;
+        let sx = 1.0 / ((i.fov * 0.5).tan() * aspect);
+        let (a, b) = if i.depth_inverted {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        (sx, a, b, [i.render[0] as f32, i.render[1] as f32])
+    });
+    // SAFETY: an open list; our heaps, pipeline and live resources; states restored.
+    unsafe {
+        barrier(list, &e.scene, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        list.CopyResource(&e.scene, back);
+        barrier(list, &e.scene, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if let Some((i, _)) = &depth {
+            barrier(
+                list,
+                &i.depth,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+        }
+        for eye in 0..2usize {
+            // Left eye half an eye distance to the left (-), right to the right (+).
+            let side = if eye == 0 { -1.0f32 } else { 1.0 };
+            let (parallax, za, zb, depth_size, has) = match terms {
+                Some((sx, za, zb, depth_size)) => (-side * half * sx * 0.5, za, zb, depth_size, 1u32),
+                None => (0.0, 0.0, 1.0, [1.0, 1.0], 0u32),
+            };
+            let constants: [u32; 10] = [
+                (size[0] as f32).to_bits(),
+                (size[1] as f32).to_bits(),
+                depth_size[0].to_bits(),
+                depth_size[1].to_bits(),
+                parallax.to_bits(),
+                inv_convergence.to_bits(),
+                za.to_bits(),
+                zb.to_bits(),
+                max_shift.to_bits(),
+                has,
+            ];
+            barrier(list, &e.eyes[eye], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let target = e.rtv(eye);
+            list.SetDescriptorHeaps(&[Some(e.heap.clone())]);
+            list.SetGraphicsRootSignature(&e.root);
+            list.SetPipelineState(&e.pipeline);
+            list.SetGraphicsRootDescriptorTable(0, e.gpu(SLOT_SCENE));
+            // Without depth the shader reads only the scene; the table still needs a valid view.
+            list.SetGraphicsRootDescriptorTable(1, e.gpu(depth.as_ref().map_or(SLOT_SCENE, |(_, slot)| *slot)));
+            list.SetGraphicsRoot32BitConstants(2, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size[0] as f32,
+                Height: size[1] as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.DrawInstanced(3, 1, 0, 0);
+            // The HUD and menus over each eye, unshifted (at the screen's depth).
+            for (plane, viewed) in planes {
+                crate::planes::record(host, list, &e.eyes[eye], size, format, plane, *viewed, true);
+            }
+            barrier(list, &e.eyes[eye], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
+        if let Some((i, _)) = &depth {
+            barrier(
+                list,
+                &i.depth,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+        }
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) || (depth.is_some() != HAD_DEPTH.swap(depth.is_some(), Ordering::Relaxed)) {
+        match (&depth, terms) {
+            (Some((i, _)), Some((sx, a, b, _))) => tracing::info!(
+                ipd = ipd_metres(Some(&vr)), near = i.near, far = i.far, fov_deg = i.fov.to_degrees(), inverted = i.depth_inverted,
+                render = ?i.render, sx, a, b, inv_convergence, max_shift, "vr: stereo eyes from depth"
+            ),
+            _ => tracing::info!(why, "vr: stereo eyes flat (no depth this frame)"),
+        }
+    }
+    FRESH.store(true, Ordering::Release);
+    let hold: Box<dyn std::any::Any + Send> = Box::new((e.scene.clone(), e.eyes.clone(), inputs.map(|i| i.hold)));
+    Some(hold)
+}
+
+static HAD_DEPTH: AtomicBool = AtomicBool::new(false);

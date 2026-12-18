@@ -688,7 +688,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 }
 
 fn wants_inputs() -> bool {
-    generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
+    generated_each() != 0
+        || crate::xefg::presents()
+        || crate::framewarp::wants_inputs()
+        || crate::dlss::nr::epoch() != 0
+        || crate::vr::stereo()
 }
 
 // CopyResource reads every mip, slice and plane. The submitted layout alone
@@ -921,7 +925,8 @@ pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
     let taken_later = crate::xefg::presents()
         || wanted().1 != 0
         || generated_each() != 0
-        || crate::framewarp::active();
+        || crate::framewarp::active()
+        || crate::vr::stereo();
     read_nr(&mut held(&SUBMITTED), taken_later, |i| {
         if i.nr_epoch != epoch {
             return None;
@@ -978,6 +983,44 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: i.vectors_jittered,
         vectors_at_output: i.vectors_at_output,
         camera,
+    })
+}
+
+/// What VR stereo ([`crate::vr`], our fork) reads of the frame the title presents next.
+pub(crate) struct VrInputs {
+    pub(crate) depth: ID3D12Resource,
+    /// The part of the depth texture the frame uses.
+    pub(crate) render: [u32; 2],
+    /// The dispatch's own projection: near and far distance, vertical field of view (radians).
+    pub(crate) near: f32,
+    pub(crate) far: f32,
+    pub(crate) fov: f32,
+    pub(crate) depth_inverted: bool,
+    /// The share of the copies, held until the list that reads them has run.
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+
+/// The last submitted depth and its projection, read and left in place (for
+/// Frame Warp or a generator at the same present). The error says why not.
+pub(crate) fn peek_for_vr() -> Result<VrInputs, &'static str> {
+    let submitted = held(&SUBMITTED);
+    let i = match submitted.as_ref() {
+        None => return Err("no upscaler dispatch submitted since the last taker"),
+        Some(None) => return Err("the upscaler dispatch or its depth copy was missed"),
+        Some(Some(i)) => i,
+    };
+    let (near, far) = (i.planes[0].min(i.planes[1]), i.planes[0].max(i.planes[1]));
+    if !(near > 0.0 && far > near && i.fov > 0.01 && i.fov < 3.1 && i.render[0] > 0 && i.render[1] > 0) {
+        return Err("the dispatch's planes or field of view are not a projection");
+    }
+    Ok(VrInputs {
+        depth: i.copies.depth.clone(),
+        render: i.render,
+        near,
+        far,
+        fov: i.fov,
+        depth_inverted: i.depth_inverted,
+        hold: Box::new(i.copies.clone()),
     })
 }
 
