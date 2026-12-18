@@ -2000,6 +2000,7 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        crate::first_person_fov::probe_dispatch(fov_degrees, aspect);
         Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
 }

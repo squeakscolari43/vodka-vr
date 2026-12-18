@@ -224,6 +224,52 @@ unsafe fn vr_free_look(base: usize, frame: usize) {
     }
 }
 
+/// What the publish hook last did, for [`probe_dispatch`]: the setting
+/// (degrees across at 16:9), the title's own lens and the lens published
+/// (both vertical degrees), as f32 bits; zero until the first one.
+static PROBE: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+static PROBE_PUBLISHES: AtomicUsize = AtomicUsize::new(0);
+
+fn probe_publish(requested: f32, native: f32, published: f32) {
+    for (slot, value) in PROBE.iter().zip([requested, native, published]) {
+        slot.store(value.to_bits(), Ordering::Relaxed);
+    }
+    PROBE_PUBLISHES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One line about every ten seconds, from the thread that records the
+/// upscaler's dispatch: the field of view at three places, to show whether
+/// the picture drawn has the field of view asked for. The published values
+/// are the camera thread's latest, a frame or two newer than the dispatch's
+/// camera; a steady lens reads the same in both.
+pub(crate) fn probe_dispatch(dispatch_vertical: f32, dispatch_aspect: f32) {
+    static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let Ok(mut next) = NEXT.try_lock() else { return };
+        let now = std::time::Instant::now();
+        if next.is_some_and(|at| now < at) {
+            return;
+        }
+        *next = Some(now + std::time::Duration::from_secs(10));
+    }
+    let across = |vertical: f32, aspect: f32| (2.0 * ((vertical.to_radians() * 0.5).tan() * aspect).atan()).to_degrees();
+    let [requested, native, published] = [0, 1, 2].map(|i| f32::from_bits(PROBE[i].load(Ordering::Relaxed)));
+    let publishes = PROBE_PUBLISHES.load(Ordering::Relaxed);
+    tracing::info!(
+        setting = ?larp_hle::settings::first_person_fov(),
+        first_person = larp_hle::firstperson::on(),
+        publishes,
+        publish_requested_across_16_9 = requested,
+        publish_native_vertical = native,
+        publish_set_vertical = published,
+        publish_set_across_16_9 = across(published, 16.0 / 9.0),
+        dispatch_vertical,
+        dispatch_aspect,
+        dispatch_across = across(dispatch_vertical, dispatch_aspect),
+        "FOV probe: the lens at publish (latest) and the camera the upscaler's dispatch has; publishes=0 means the FOV hook has not changed a frame"
+    );
+}
+
 unsafe extern "C" fn before_publish(regs: *mut Regs) {
     {
         let base = BASE.load(Ordering::Acquire);
@@ -258,6 +304,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
         let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
         let before = *lens;
         apply(lens, native, horizontal);
+        probe_publish(horizontal, native, *lens);
         if trace_lens() {
             static FRAMES: AtomicUsize = AtomicUsize::new(0);
             let n = FRAMES.fetch_add(1, Ordering::Relaxed);
