@@ -220,6 +220,12 @@ pub fn hand_idle() {
     }
 }
 
+/// Free look begins again (lead's): the aim as it is now is straight ahead,
+/// so nothing has been given in heading, and in pitch what the aim holds.
+pub fn hand_rebase(aim_pitch: f32) {
+    *HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = [0.0, aim_pitch.clamp(-1.3, 1.3)];
+}
+
 /// All the turn the arm has given the look so far (heading, pitch), for
 /// whoever draws the camera and wants it to stay with the head.
 pub fn hand_given() -> [f32; 2] {

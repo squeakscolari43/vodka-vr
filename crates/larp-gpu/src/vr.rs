@@ -1444,7 +1444,16 @@ pub fn head_view(aim_pitch: f32) -> Option<[f32; 2]> {
     let turned = match look.last {
         Some(last) if last.at.elapsed().as_millis() < 300 => wrap(head.yaw - last.yaw),
         _ => {
+            // Free look begins (again): the aim as it is now is straight ahead, for the head and
+            // for the arm, and the frames' cameras from before are not this view's.
             look.forward = head.yaw;
+            crate::vr_input::hand_rebase(aim_pitch);
+            look.ticks.clear();
+            look.pitches.clear();
+            look.submitted = None;
+            look.placed = None;
+            look.before = None;
+            look.pending.clear();
             0.0
         }
     };
@@ -1995,11 +2004,17 @@ pub(crate) fn hud_shift() -> Option<[f32; 2]> {
     if !look.driving {
         return None;
     }
-    let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400)?;
+    // The camera of the picture being drawn: the one submitted and not yet placed (a plain
+    // present draws its HUD before the picture is placed), else the one last placed.
+    let cam = look.submitted.or(look.placed).filter(|c| c.at.elapsed().as_millis() < 400)?;
     let arm = crate::vr_input::hand_given();
-    let heading = wrap(cam.head_yaw? - look.forward - arm[0]);
-    let pitch = cam.head_pitch? - look.aim_pitch;
-    if heading.abs() > 1.4 || pitch.abs() > 1.4 {
+    // The camera's heading from the aim's, its pitch, and the aim's pitch.
+    let (h, hp, ap) = (wrap(cam.head_yaw? - look.forward - arm[0]), cam.head_pitch?, look.aim_pitch);
+    // The aim's direction in the camera's own axes (right, up, forward), then onto the picture.
+    let right = ap.cos() * h.sin();
+    let up = ap.sin() * hp.cos() - ap.cos() * h.cos() * hp.sin();
+    let forward = ap.cos() * h.cos() * hp.cos() + ap.sin() * hp.sin();
+    if forward < 0.15 {
         // Looking away from the aim altogether: the HUD is out of the picture.
         return Some([4.0, 0.0]);
     }
@@ -2009,5 +2024,5 @@ pub(crate) fn hud_shift() -> Option<[f32; 2]> {
         return None;
     }
     // The head turned left puts the aim to the right; the head up puts it below.
-    Some([heading.tan() / half_h, pitch.tan() / (heading.cos() * half_v)])
+    Some([right / forward / half_h, -up / forward / half_v])
 }
