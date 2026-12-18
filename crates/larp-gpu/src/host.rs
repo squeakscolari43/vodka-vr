@@ -16336,7 +16336,7 @@ impl Host {
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 }
-                crate::vr::record(&self.device, &self.queues[crate::queues::GRAPHICS], list, &back, size, format)
+                crate::vr::record(&self.device, &self.queues[crate::queues::GRAPHICS], list, &back, size, format, crate::vr::Picture::Whole)
             } else {
                 None
             };

@@ -1356,7 +1356,11 @@ impl Presenting {
                 // included, also goes to the headset's screen (`crate::vr`).
                 if crate::vr::enabled() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    vr_taken = crate::vr::record(&host.device, host.graphics_queue(), list, &back, size, format);
+                    let picture = match shown {
+                        Shown::Generated(_) => crate::vr::Picture::Generated,
+                        Shown::Kept => crate::vr::Picture::Kept,
+                    };
+                    vr_taken = crate::vr::record(&host.device, host.graphics_queue(), list, &back, size, format, picture);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
@@ -1644,6 +1648,8 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    // VR (our fork): the pictures shown from here on are of this frame and its camera.
+    crate::vr::frame_begins();
     // Even a present with no captured inputs must free finished slots.
     p.reap();
     p.window = (window, format);
