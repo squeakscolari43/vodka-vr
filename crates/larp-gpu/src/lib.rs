@@ -18,6 +18,7 @@
 mod submitzones;
 mod submitahead;
 pub mod vr;
+pub mod vr_input;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
