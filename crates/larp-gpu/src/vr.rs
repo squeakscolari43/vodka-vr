@@ -26,9 +26,25 @@
 //! reach): `LARP_FRAME_GENERATION=2x` gives the headset about twice the
 //! title's frames.
 //!
+//! Head-look (stage 2): with `LARP_VR_HEADLOOK=1` the head's turns go into
+//! the title's look (`larp_hle::mouselook` asks [`head_turn`] at each run of
+//! it), and each picture sits where the head pointed when the title made it,
+//! as wide as the title's field of view. Between the title's frames the
+//! picture stays put in the room, so looking around is at the headset's
+//! rate. F11 switches it off and on; off, or while the title holds the
+//! camera (cutscenes, menus), the picture is the flat screen again, in front
+//! of where the head points then.
+//! - `LARP_VR_HEADLOOK=1` head-look on at the start (F11 toggles either way).
+//! - `LARP_VR_WORLD_DISTANCE` metres to the picture with head-look (default 10).
+//! - `LARP_VR_FOV_SCALE` the picture's size against the title's field of view (default 1.0).
+//! - `LARP_VR_LAG_TICKS` runs of the look between a head sample and its picture
+//!   (0 to 4; default measured while the head turns, 1 until then).
+//!
 //! Needs `openxr_loader.dll` (Khronos' OpenXR loader) beside `vodka.exe`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use openxr as xr;
@@ -48,7 +64,7 @@ fn env_f32(name: &str, default: f32) -> f32 {
 }
 
 /// Whether the headset screen is asked for (`LARP_VR=1`).
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_on("LARP_VR"))
 }
@@ -143,6 +159,8 @@ struct Vr {
     ended: AtomicBool,
     /// Pictures handed over, for the log.
     pictures: AtomicU64,
+    /// Where the picture last handed over sits (set under `screen`'s lock).
+    place: Mutex<Place>,
 }
 
 // SAFETY: as above; the session is thread-safe by the openxr crate's design.
@@ -229,6 +247,7 @@ fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> anyhow::Result<Ar
         .find(|f| formats.contains(&(f.0 as u32)))
         .ok_or_else(|| anyhow::anyhow!("the runtime offers no 8-bit sRGB swapchain format ({formats:?})"))?;
     let space = session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
+    let head = session.create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
     let root = root_signature(device)?;
     let vr = Arc::new(Vr {
         session,
@@ -239,10 +258,11 @@ fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> anyhow::Result<Ar
         running: AtomicBool::new(false),
         ended: AtomicBool::new(false),
         pictures: AtomicU64::new(0),
+        place: Mutex::new(Place::Screen { yaw: 0.0 }),
     });
     let looped = vr.clone();
     std::thread::Builder::new().name("vr frames".into()).spawn(move || {
-        if let Err(e) = frames(&looped, instance, waiter, stream, space) {
+        if let Err(e) = frames(&looped, instance, waiter, stream, space, head) {
             tracing::warn!(error = %e, "vr: the headset's frame loop ended");
         }
         looped.ended.store(true, Ordering::Release);
@@ -260,7 +280,11 @@ fn frames(
     mut waiter: xr::FrameWaiter,
     mut stream: xr::FrameStream<xr::D3D12>,
     space: xr::Space,
+    head: xr::Space,
 ) -> anyhow::Result<()> {
+    let world_distance = env_f32("LARP_VR_WORLD_DISTANCE", 10.0).max(0.5);
+    let fov_scale = env_f32("LARP_VR_FOV_SCALE", 1.0).clamp(0.2, 3.0);
+    let mut key_was = false;
     let distance = env_f32("LARP_VR_DISTANCE", 3.0).max(0.3);
     let width_m = env_f32("LARP_VR_WIDTH", 4.0).max(0.1);
     let lift = env_f32("LARP_VR_HEIGHT", 0.0);
@@ -294,10 +318,63 @@ fn frames(
         }
         let frame = waiter.wait()?;
         stream.begin()?;
+        // The head, for the title's look and for where the picture sits.
+        let mut eye = [0.0f32; 3];
+        if let Ok(at) = head.locate(&space, frame.predicted_display_time)
+            && at.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+        {
+            let q = at.pose.orientation;
+            let f = [-2.0 * (q.x * q.z + q.w * q.y), -2.0 * (q.y * q.z - q.w * q.x), -(1.0 - 2.0 * (q.x * q.x + q.y * q.y))];
+            if at.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID) {
+                eye = [at.pose.position.x, at.pose.position.y, at.pose.position.z];
+            }
+            *HEAD.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Head { yaw: (-f[0]).atan2(-f[2]), pitch: f[1].clamp(-1.0, 1.0).asin(), at: Instant::now() });
+        }
+        // F11 switches head-look.
+        // SAFETY: a key's state, of any thread.
+        let key = unsafe { GetAsyncKeyState(0x7A) } as u16 & 0x8000 != 0;
+        if key && !key_was {
+            let on = !headlook().fetch_xor(true, Ordering::AcqRel);
+            tracing::info!(on, "vr: head-look switched (F11)");
+        }
+        key_was = key;
         let screen = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
         match screen.as_ref() {
             Some(s) if frame.should_render && vr.shown.load(Ordering::Acquire) => {
-                let height_m = width_m * s.height as f32 / s.width as f32;
+                let place = *vr.place.lock().unwrap_or_else(|e| e.into_inner());
+                let (pose, width_m, height_m) = match place {
+                    Place::World { yaw, pitch, fov, aspect } => {
+                        let (sy, cy) = (yaw * 0.5).sin_cos();
+                        let (sp, cp) = (pitch * 0.5).sin_cos();
+                        // Forward of yaw then pitch: (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch).
+                        let dir = [-yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()];
+                        let h = 2.0 * world_distance * (fov * 0.5).tan() * fov_scale;
+                        (
+                            xr::Posef {
+                                orientation: xr::Quaternionf { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp },
+                                position: xr::Vector3f {
+                                    x: eye[0] + dir[0] * world_distance,
+                                    y: eye[1] + dir[1] * world_distance,
+                                    z: eye[2] + dir[2] * world_distance,
+                                },
+                            },
+                            h * aspect,
+                            h,
+                        )
+                    }
+                    Place::Screen { yaw } => {
+                        let (sy, cy) = (yaw * 0.5).sin_cos();
+                        (
+                            xr::Posef {
+                                orientation: xr::Quaternionf { x: 0.0, y: sy, z: 0.0, w: cy },
+                                position: xr::Vector3f { x: -yaw.sin() * distance, y: lift, z: -yaw.cos() * distance },
+                            },
+                            width_m,
+                            width_m * s.height as f32 / s.width as f32,
+                        )
+                    }
+                };
                 let quad = xr::CompositionLayerQuad::new()
                     .space(&space)
                     .eye_visibility(xr::EyeVisibility::BOTH)
@@ -307,10 +384,7 @@ fn frames(
                             extent: xr::Extent2Di { width: s.width as i32, height: s.height as i32 },
                         }),
                     )
-                    .pose(xr::Posef {
-                        orientation: xr::Quaternionf::IDENTITY,
-                        position: xr::Vector3f { x: 0.0, y: lift, z: -distance },
-                    })
+                    .pose(pose)
                     .size(xr::Extent2Df { width: width_m, height: height_m });
                 stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&quad])?;
             }
@@ -507,6 +581,7 @@ fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, from: D3
 /// once the list that draws into it has been sent ([`Taken::release`]).
 pub(crate) struct Taken {
     vr: Arc<Vr>,
+    place: Place,
 }
 
 impl Taken {
@@ -527,6 +602,7 @@ impl Taken {
         if let Some(s) = screen.as_mut() {
             match s.swapchain.release_image() {
                 Ok(()) => {
+                    *self.vr.place.lock().unwrap_or_else(|e| e.into_inner()) = self.place;
                     self.vr.shown.store(true, Ordering::Release);
                     let n = self.vr.pictures.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n % 3000 == 0 {
@@ -649,5 +725,287 @@ pub(crate) fn record(
         barrier(list, &s.mirror, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     }
     drop(guard);
-    Some(Taken { vr })
+    let place = place_now();
+    Some(Taken { vr, place })
+}
+
+// ---- Head-look (stage 2) ----
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+}
+
+/// Where a picture sits in the room.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// The flat screen, in front of a heading (radians, left positive).
+    Screen { yaw: f32 },
+    /// Where the head pointed when the title made the picture, as wide as
+    /// the title's field of view (vertical, radians) and aspect.
+    World { yaw: f32, pitch: f32, fov: f32, aspect: f32 },
+}
+
+/// The head in the room: heading (left positive) and pitch (up positive).
+#[derive(Clone, Copy)]
+struct Head {
+    yaw: f32,
+    pitch: f32,
+    at: Instant,
+}
+
+static HEAD: Mutex<Option<Head>> = Mutex::new(None);
+
+fn headlook() -> &'static AtomicBool {
+    static ON: OnceLock<AtomicBool> = OnceLock::new();
+    ON.get_or_init(|| AtomicBool::new(env_on("LARP_VR_HEADLOOK")))
+}
+
+fn head_now() -> Option<Head> {
+    (*HEAD.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250)
+}
+
+fn wrap(a: f32) -> f32 {
+    let t = std::f32::consts::TAU;
+    let a = a % t;
+    if a > t * 0.5 { a - t } else if a < -t * 0.5 { a + t } else { a }
+}
+
+/// The title's camera at its latest upscaler dispatch.
+#[derive(Clone, Copy)]
+struct Cam {
+    yaw: f32,
+    pitch: f32,
+    fov: f32,
+    aspect: f32,
+    /// The head's heading at the run of the look this frame came from.
+    head_yaw: Option<f32>,
+    at: Instant,
+}
+
+const LAGS: usize = 5;
+
+struct Look {
+    /// The head at the last run of the look, and when.
+    last: Option<Head>,
+    /// The head's heading at each of the last runs, and the turn given there.
+    ticks: VecDeque<(f32, f32)>,
+    cam: Option<Cam>,
+    /// Cameras by the list their dispatch was recorded on, until it is submitted.
+    pending: Vec<(usize, Cam)>,
+    /// The camera of the last list submitted, until its present; and the one last placed.
+    submitted: Option<Cam>,
+    placed: Option<Cam>,
+    /// Squared misfit of the camera's turn against the turn given 0..4 runs back.
+    misfit: [f32; LAGS],
+    moved: f32,
+    /// Sum of camera turn times given turn at the chosen lag: its sign says
+    /// whether the camera follows the head the right way round.
+    agree: f32,
+    lag: usize,
+    /// The look was driven lately; the flat screen's heading when it is not.
+    driving: bool,
+    screen_yaw: f32,
+    said: Option<Instant>,
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    last: None,
+    ticks: VecDeque::new(),
+    cam: None,
+    pending: Vec::new(),
+    submitted: None,
+    placed: None,
+    misfit: [0.0; LAGS],
+    moved: 0.0,
+    agree: 0.0,
+    lag: 1,
+    driving: false,
+    screen_yaw: 0.0,
+    said: None,
+});
+
+fn lag_fixed() -> Option<usize> {
+    static FIXED: OnceLock<Option<usize>> = OnceLock::new();
+    *FIXED.get_or_init(|| std::env::var("LARP_VR_LAG_TICKS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n < LAGS))
+}
+
+/// The head's turn since the last run of the title's look, as (heading,
+/// pitch) in radians to add to the look's own (heading up is to the left,
+/// pitch up is up), once for each run. `None` when head-look is off or
+/// there is no head. Called by `larp_hle::mouselook` on the title's thread.
+pub fn head_turn() -> Option<[f32; 2]> {
+    if !enabled() {
+        return None;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let head = if headlook().load(Ordering::Acquire) { head_now() } else { None };
+    let Some(head) = head else {
+        look.last = None;
+        return None;
+    };
+    let turn = match look.last {
+        // A gap (the title held the camera, head-look was off): start from here.
+        Some(last) if last.at.elapsed().as_millis() < 300 => {
+            let dt = last.at.elapsed().as_secs_f32().min(0.1);
+            let mut pitch = head.pitch - last.pitch;
+            // The camera's pitch is pulled to the head's, so the horizon stays level with the room's.
+            // Only while the head is nearly still and past a half-degree deadband: the camera
+            // seen is a few frames old, and pulling during a turn overshoots (Astra's review).
+            if let Some(cam) = look.cam.filter(|c| c.at.elapsed().as_millis() < 300) {
+                let off = head.pitch - cam.pitch;
+                if pitch.abs() < 0.004 && off.abs() > 0.009 {
+                    pitch += (off * 2.0 * dt).clamp(-0.6 * dt, 0.6 * dt);
+                }
+            }
+            [wrap(head.yaw - last.yaw).clamp(-0.8, 0.8), pitch.clamp(-0.8, 0.8)]
+        }
+        _ => [0.0, 0.0],
+    };
+    look.last = Some(Head { at: Instant::now(), ..head });
+    if look.ticks.len() >= 16 {
+        look.ticks.pop_front();
+    }
+    look.ticks.push_back((head.yaw, turn[0]));
+    Some(turn)
+}
+
+/// The title holds the camera at this run of its look (a cutscene, a
+/// minigame): nothing was given, and the next turn starts afresh.
+pub fn head_idle() {
+    if enabled() {
+        LOOK.lock().unwrap_or_else(|e| e.into_inner()).last = None;
+    }
+}
+
+/// The title's camera at an upscaler dispatch, on the thread that records it.
+pub(crate) fn note_camera(list: usize, camera: Option<crate::dlssfg::Camera>) {
+    let Some(c) = camera else { return };
+    // Rows right, up, back, position; the world's up is +Z, heading 0 looks along +Y.
+    let f = [-c.matrix[2][0], -c.matrix[2][1], -c.matrix[2][2]];
+    if !f.iter().all(|v| v.is_finite()) || !(5.0..175.0).contains(&c.fov_degrees) || !(0.2..8.0).contains(&c.aspect) {
+        return;
+    }
+    let yaw = (-f[0]).atan2(f[1]);
+    let pitch = f[2].atan2(f[0].hypot(f[1]));
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    // Which run of the look this frame came from: the lag at which the
+    // camera's turn best matches the turn given.
+    if let Some(prev) = look.cam.filter(|p| p.at.elapsed().as_millis() < 200) {
+        let turned = wrap(yaw - prev.yaw);
+        let n = look.ticks.len();
+        if n >= LAGS {
+            let given: [f32; LAGS] = std::array::from_fn(|k| look.ticks[n - 1 - k].1);
+            let energy: f32 = given.iter().map(|g| g * g).sum::<f32>() + turned * turned;
+            if energy > 1e-6 {
+                for k in 0..LAGS {
+                    look.misfit[k] = look.misfit[k] * 0.995 + (turned - given[k]).powi(2);
+                }
+                look.moved = look.moved * 0.995 + energy;
+                if look.moved > 0.02 {
+                    // Changed only for a lag that fits clearly better (5%) than the one in use.
+                    let best = (0..LAGS).min_by(|a, b| look.misfit[*a].total_cmp(&look.misfit[*b])).unwrap_or(1);
+                    if look.misfit[best] < look.misfit[look.lag] * 0.95 {
+                        look.lag = best;
+                    }
+                }
+                let lag = lag_fixed().unwrap_or(look.lag);
+                look.agree = look.agree * 0.995 + turned * given[lag];
+            }
+        }
+    }
+    let lag = lag_fixed().unwrap_or(look.lag);
+    let n = look.ticks.len();
+    let head_yaw = (n > lag && look.last.is_some()).then(|| look.ticks[n - 1 - lag].0);
+    let cam = Cam { yaw, pitch, fov: c.fov_degrees.to_radians(), aspect: c.aspect, head_yaw, at: Instant::now() };
+    look.cam = Some(cam);
+    // The camera waits with its list: the title records the next frame while this one is still to be shown.
+    if list != 0 {
+        look.pending.retain(|(k, _)| *k != list);
+        if look.pending.len() >= 32 {
+            look.pending.remove(0);
+        }
+        look.pending.push((list, cam));
+    } else {
+        look.submitted = Some(cam);
+    }
+    if look.last.is_some() && look.said.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+        look.said = Some(Instant::now());
+        let head_pitch = look.last.map_or(0.0, |h| h.pitch.to_degrees());
+        tracing::info!(
+            lag_ticks = lag,
+            misfit = ?look.misfit,
+            follows = look.agree,
+            head_pitch_deg = head_pitch,
+            camera_pitch_deg = pitch.to_degrees(),
+            fov_deg = c.fov_degrees,
+            aspect = c.aspect,
+            "vr: head-look"
+        );
+    }
+}
+
+/// Whether the camera is wanted at each dispatch.
+pub(crate) fn wants_camera() -> bool {
+    enabled()
+}
+
+/// Where the picture being presented now sits.
+fn place_now() -> Place {
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let driven = look.last.is_some_and(|h| h.at.elapsed().as_millis() < 300);
+    // This picture's own camera: the one of the dispatch submitted since the last present, else the last placed.
+    if let Some(cam) = look.submitted.take() {
+        look.placed = Some(cam);
+    }
+    let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400);
+    if let (true, Some(cam)) = (driven, cam)
+        && let Some(yaw) = cam.head_yaw
+    {
+        look.driving = true;
+        return Place::World { yaw, pitch: cam.pitch, fov: cam.fov, aspect: cam.aspect };
+    }
+    if look.driving || !look.screen_set() {
+        // Head-look ends (or has not begun): the flat screen, in front of the head as it is now.
+        look.driving = false;
+        if let Some(head) = head_now() {
+            look.screen_yaw = head.yaw;
+            look.said = None;
+        }
+    }
+    Place::Screen { yaw: look.screen_yaw }
+}
+
+impl Look {
+    /// The flat screen has had a heading from the head (not the start's 0 only).
+    fn screen_set(&self) -> bool {
+        self.screen_yaw != 0.0 || self.cam.is_none()
+    }
+}
+
+/// The title submits these lists on the thread that presents: the camera
+/// recorded with one of them is the next picture's.
+pub(crate) fn submitted(lists: impl Iterator<Item = usize>) {
+    if !enabled() {
+        return;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if look.pending.is_empty() {
+        return;
+    }
+    for list in lists {
+        if let Some(i) = look.pending.iter().position(|(k, _)| *k == list) {
+            let cam = look.pending.remove(i).1;
+            look.submitted = Some(cam);
+        }
+    }
+}
+
+/// A recording that is dropped or reset never reaches [`submitted`].
+pub(crate) fn discard(list: usize) {
+    if !enabled() {
+        return;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    look.pending.retain(|(k, _)| *k != list);
 }

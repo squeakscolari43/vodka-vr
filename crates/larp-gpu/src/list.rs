@@ -139,6 +139,7 @@ struct List {
 impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+        crate::vr::discard(std::ptr::from_ref(self) as usize);
     }
 }
 
@@ -966,6 +967,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     crate::dlssfg::discard_recording(this);
+    crate::vr::discard(this as usize);
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).

@@ -299,9 +299,24 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if block_locked {
         if locked {
             discard_raw();
+            larp_gpu::vr::head_idle();
         }
         return;
     }
+    // VR head-look (our fork): the head's turn since the last tick, the
+    // same for every camera block of one tick.
+    let head = {
+        let now = now_us();
+        let mut latch = HEAD_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_block, last_us, last_ms, last_turn) = *latch;
+        if share_latched(last_block, block as usize, last_us, now, last_ms, now_ms) {
+            last_turn
+        } else {
+            let turn = larp_gpu::vr::head_turn();
+            *latch = (block as usize, now, now_ms, turn);
+            turn
+        }
+    };
 
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
     // SAFETY: these are the two look scales in the live LookInputBlock.
@@ -313,16 +328,17 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
     let (dx, dy) = take_delta(block as usize, now_ms, scale);
-    if dx == 0 && dy == 0 {
+    if dx == 0 && dy == 0 && head.is_none() {
         return;
     }
+    let [head_h, head_p] = head.unwrap_or([0.0, 0.0]);
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -(dx as f32) * sens * sx + head_h;
+            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy + head_p;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -367,6 +383,9 @@ struct TickLock {
     all_locked: bool,
     locked: bool,
 }
+
+/// The head's turn of the last tick: the block it was first given to, when, and the turn.
+static HEAD_LATCH: std::sync::Mutex<(usize, u64, u32, Option<[f32; 2]>)> = std::sync::Mutex::new((0, 0, 0, None));
 
 static TICK_LOCK: std::sync::Mutex<TickLock> = std::sync::Mutex::new(TickLock::NEW);
 
