@@ -218,6 +218,56 @@ fn pace() -> bool {
 
 /// Pictures that were not shown: made while [`WAITING_MOST`] waited.
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Why pictures were skipped (each also counts in `SKIPPED`): the screen was held too long by
+/// the headset's loop, the compositor did not let go of an image in time, a paced picture
+/// still waited.
+static SKIPPED_LOCK: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_IMAGE: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_QUEUE: AtomicU64 = AtomicU64::new(0);
+/// The longest waits since the last pacing line, in microseconds: a present's for the screen
+/// and for an image, the loop's for the screen, and the loop's end of frame.
+static LONGEST_PRESENT_LOCK: AtomicU64 = AtomicU64::new(0);
+static LONGEST_IMAGE_WAIT: AtomicU64 = AtomicU64::new(0);
+static LONGEST_LOOP_LOCK: AtomicU64 = AtomicU64::new(0);
+static LONGEST_END: AtomicU64 = AtomicU64::new(0);
+
+fn skipped(why: &AtomicU64) {
+    why.fetch_add(1, Ordering::Relaxed);
+    SKIPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+fn longest(of: &AtomicU64, since: Instant) {
+    of.fetch_max(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// How long a present waits for the screen while the headset's loop holds it (it holds it
+/// for its end of frame, a few milliseconds under load): longer, the picture is not shown.
+const SCREEN_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The screen for a present: waited for, but not without end.
+fn screen_for_present(vr: &Vr) -> Option<std::sync::MutexGuard<'_, Option<Screen>>> {
+    let from = Instant::now();
+    let guard = loop {
+        match vr.screen.try_lock() {
+            Ok(guard) => break Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let waited = from.elapsed();
+                if waited >= SCREEN_WAIT {
+                    break None;
+                }
+                // (Yielding first: the loop mostly lets go within the millisecond.)
+                if waited.as_micros() < 500 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(250));
+                }
+            }
+        }
+    };
+    longest(&LONGEST_PRESENT_LOCK, from);
+    guard
+}
 
 impl Screen {
     /// Gives back the image waited for last, which nothing was drawn into.
@@ -239,7 +289,10 @@ impl Screen {
 /// answers a timeout (XR_TIMEOUT_EXPIRED, a success code) as if the image
 /// were ready, and a failed release leaves it asserting at the next wait.
 struct Chain {
-    swapchain: xr::Swapchain<xr::D3D12>,
+    /// (Shared with a present that waits for an image off the screen's lock: not destroyed under it.)
+    swapchain: Arc<xr::Swapchain<xr::D3D12>>,
+    /// A present waits for the image acquired, off the screen's lock: no other takes one meanwhile.
+    waiting: bool,
     /// An image acquired and not yet waited for with success: its index.
     /// It is waited for again before another is acquired (the runtime
     /// waits for and releases images oldest first).
@@ -261,45 +314,48 @@ enum Got {
     Broken,
 }
 
-/// How long a present waits for the compositor to let go of an image.
-const IMAGE_WAIT_NS: i64 = 2_000_000;
+/// How long a present waits for the compositor to let go of an image. The wait is off the
+/// screen's lock, so the headset's loop runs on meanwhile; about a refresh is enough for the
+/// compositor to move on to a newer image.
+const IMAGE_WAIT_NS: i64 = 15_000_000;
 
 impl Chain {
     fn new(swapchain: xr::Swapchain<xr::D3D12>) -> Chain {
-        Chain { swapchain, acquired: None, held: false, broken: false }
+        Chain { swapchain: Arc::new(swapchain), waiting: false, acquired: None, held: false, broken: false }
     }
 
-    /// The next image to draw into: acquired (unless one acquired before
-    /// still waits) and waited for, shortly.
-    fn take(&mut self) -> Got {
+    /// Acquires the next image (unless one acquired before still waits), to be waited for
+    /// with [`wait_image`] off the screen's lock and then told to [`Chain::waited`].
+    fn begin(&mut self) -> Result<Arc<xr::Swapchain<xr::D3D12>>, Got> {
         if self.broken {
-            return Got::Broken;
+            return Err(Got::Broken);
         }
-        if self.held {
+        if self.held || self.waiting {
             // One image waited for and not released at a time.
-            return Got::NotReady;
+            return Err(Got::NotReady);
         }
-        let fp = self.swapchain.instance().fp();
-        let raw = self.swapchain.as_raw();
         if self.acquired.is_none() {
             let mut index = 0u32;
             // SAFETY: a live swapchain; the runtime writes the index.
-            let got = unsafe { (fp.acquire_swapchain_image)(raw, std::ptr::null(), &mut index) };
+            let got = unsafe { (self.swapchain.instance().fp().acquire_swapchain_image)(self.swapchain.as_raw(), std::ptr::null(), &mut index) };
             // (None is out here, so even XR_ERROR_CALL_ORDER_INVALID is a failure.)
             if got.into_raw() < 0 {
                 tracing::warn!(result = ?got, "vr: no swapchain image acquired");
                 self.broken = true;
-                return Got::Broken;
+                return Err(Got::Broken);
             }
             self.acquired = Some(index);
         }
-        let info = xr::sys::SwapchainImageWaitInfo {
-            ty: xr::sys::SwapchainImageWaitInfo::TYPE,
-            next: std::ptr::null_mut(),
-            timeout: xr::Duration::from_nanos(IMAGE_WAIT_NS),
-        };
-        // SAFETY: a live swapchain with an image acquired and not waited for.
-        let waited = unsafe { (fp.wait_swapchain_image)(raw, &info) };
+        self.waiting = true;
+        Ok(self.swapchain.clone())
+    }
+
+    /// The answer of [`wait_image`] for the image acquired in [`Chain::begin`].
+    fn waited(&mut self, waited: xr::sys::Result) -> Got {
+        self.waiting = false;
+        if self.broken {
+            return Got::Broken;
+        }
         if waited == xr::sys::Result::TIMEOUT_EXPIRED {
             // Still the compositor's: the same image is waited for again at the next picture.
             return Got::NotReady;
@@ -329,6 +385,20 @@ impl Chain {
         }
         true
     }
+}
+
+/// Waits for the image last acquired of `swapchain` (the raw call: a timeout is not a success).
+fn wait_image(swapchain: &xr::Swapchain<xr::D3D12>) -> xr::sys::Result {
+    let info = xr::sys::SwapchainImageWaitInfo {
+        ty: xr::sys::SwapchainImageWaitInfo::TYPE,
+        next: std::ptr::null_mut(),
+        timeout: xr::Duration::from_nanos(IMAGE_WAIT_NS),
+    };
+    let from = Instant::now();
+    // SAFETY: a live swapchain (shared) with an image acquired and not waited for.
+    let waited = unsafe { (swapchain.instance().fp().wait_swapchain_image)(swapchain.as_raw(), &info) };
+    longest(&LONGEST_IMAGE_WAIT, from);
+    waited
 }
 
 /// A screen no longer used, kept until no list can still use it (lists
@@ -447,6 +517,8 @@ struct Pacing {
     passed: u64,
     refreshes: u32,
     skipped: u64,
+    /// The skips by reason as of the last line (screen held, image not ready, paced one waiting).
+    reasons: [u64; 3],
     since: Option<Instant>,
     /// The refreshes a picture stays at least before the next takes its
     /// place (paced), less one: 0 until the rates are known.
@@ -516,10 +588,25 @@ impl Pacing {
                 self.stayed[1],
                 self.stayed[2],
                 self.stayed[3],
-                self.passed + (skipped - self.skipped),
+                self.passed + skipped.saturating_sub(self.skipped),
                 self.least + 1,
             );
         }
+        // Why, and what held things up (said apart: the line above is read by its shape).
+        let reasons = [&SKIPPED_LOCK, &SKIPPED_IMAGE, &SKIPPED_QUEUE].map(|why| why.load(Ordering::Relaxed));
+        let ms = |of: &AtomicU64| of.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        tracing::info!(
+            "vr: never shown by reason: screen held {}, image not ready {}, paced one waiting {}, another came the same refresh {}; longest ms: present for the screen {:.1}, present for an image {:.1}, loop for the screen {:.1}, loop's end of frame {:.1}",
+            reasons[0].saturating_sub(self.reasons[0]),
+            reasons[1].saturating_sub(self.reasons[1]),
+            reasons[2].saturating_sub(self.reasons[2]),
+            self.passed,
+            ms(&LONGEST_PRESENT_LOCK),
+            ms(&LONGEST_IMAGE_WAIT),
+            ms(&LONGEST_LOOP_LOCK),
+            ms(&LONGEST_END),
+        );
+        self.reasons = reasons;
         self.stayed = [0; 4];
         self.passed = 0;
         self.refreshes = 0;
@@ -747,7 +834,9 @@ fn frames(
             tracing::info!(on, "vr: head-look switched (F11)");
         }
         key_was = key;
+        let locking = Instant::now();
         let mut screen = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
+        longest(&LONGEST_LOOP_LOCK, locking);
         // Paced: the next waiting picture goes to the runtime now, one a refresh.
         let mut fresh = 0u64;
         if !vr.shown.load(Ordering::Acquire) {
@@ -788,6 +877,7 @@ fn frames(
         if frame.should_render {
             pacing.refresh(fresh, vr.pictures.load(Ordering::Relaxed), frame.predicted_display_period.as_nanos());
         }
+        let ending = Instant::now();
         match screen.as_ref() {
             Some(s) if frame.should_render && vr.shown.load(Ordering::Acquire) => {
                 let place = *vr.place.lock().unwrap_or_else(|e| e.into_inner());
@@ -874,6 +964,7 @@ fn frames(
             _ => stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[])?,
         }
         drop(screen);
+        longest(&LONGEST_END, ending);
     }
 }
 
@@ -1166,21 +1257,11 @@ pub(crate) fn record(
     if !vr.running.load(Ordering::Acquire) || !vr.rendering.load(Ordering::Acquire) {
         return None;
     }
-    // The headset's loop holds the screen while it ends a frame: this present waits for it
-    // shortly, and its picture is not shown if that is not enough.
-    let mut guard = {
-        let until = Instant::now() + std::time::Duration::from_millis(2);
-        loop {
-            match vr.screen.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => std::thread::yield_now(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    SKIPPED.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-            }
-        }
+    // The headset's loop holds the screen while it ends a frame: this present waits for it,
+    // as long as an end of frame may take, and its picture is not shown if that is not enough.
+    let Some(mut guard) = screen_for_present(&vr) else {
+        skipped(&SKIPPED_LOCK);
+        return None;
     };
     // Again under the lock: the loop takes the screen away under it when the session ends.
     if vr.ended.load(Ordering::Acquire) || !vr.running.load(Ordering::Acquire) || !vr.rendering.load(Ordering::Acquire) {
@@ -1208,15 +1289,36 @@ pub(crate) fn record(
     let s = guard.as_mut()?;
     if s.waiting.len() >= WAITING_MOST {
         // The headset's loop is behind (or stopped): this picture is not shown.
-        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        skipped(&SKIPPED_QUEUE);
         return None;
     }
-    let index = match s.chain.take() {
+    // The image: acquired under the lock, waited for off it (the headset's loop runs on
+    // meanwhile), and the answer taken under it again.
+    let id = s.id;
+    let got = match s.chain.begin() {
+        Ok(swapchain) => {
+            drop(guard);
+            let waited = wait_image(&swapchain);
+            // (Not bounded: the answer must reach the swapchain's state. The loop holds it for an end of frame at most.)
+            guard = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(s) if s.id == id => s.chain.waited(waited),
+                // The screen went meanwhile (the session ended, its swapchain failed): its images with it.
+                _ => return None,
+            }
+        }
+        Err(got) => got,
+    };
+    if vr.ended.load(Ordering::Acquire) {
+        return None;
+    }
+    let s = guard.as_mut()?;
+    let index = match got {
         Got::Image(index) => index,
         Got::NotReady => {
             // Nothing is drawn or released before a wait that succeeds: the image acquired
             // is waited for again at the next picture.
-            SKIPPED.fetch_add(1, Ordering::Relaxed);
+            skipped(&SKIPPED_IMAGE);
             return None;
         }
         Got::Broken => {
