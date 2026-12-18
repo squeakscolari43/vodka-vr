@@ -1216,19 +1216,15 @@ pub fn head_turn() -> Option<[f32; 2]> {
 /// the aim. Called by `larp_hle::mouselook` on the title's thread.
 pub fn hand_turn() -> Option<[f32; 2]> {
     if !enabled() || aim_mode() || !headlook().load(Ordering::Acquire) {
-        crate::vr_input::hand_idle();
         return None;
     }
     let (forward, aim_pitch) = {
         let look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
-        (look.forward, look.aim_pitch)
+        // The aim's pitch as `head_view` last saw it; not known when that was a while ago.
+        let fresh = look.last.is_some_and(|h| h.at.elapsed().as_millis() < 300);
+        (look.forward, if fresh { look.aim_pitch } else { f32::NAN })
     };
     crate::vr_input::hand_turn(forward, aim_pitch)
-}
-
-/// The title holds the camera at this run of its look: the arm's next turn starts afresh.
-pub fn hand_idle() {
-    crate::vr_input::hand_idle();
 }
 
 /// The title holds the camera at this run of its look (a cutscene, a

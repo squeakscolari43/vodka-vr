@@ -27,10 +27,12 @@
 //!
 //! Aiming with the arm (`LARP_VR_HAND_AIM=1`, off by default): the right
 //! controller's aim pose is located each headset frame against the room,
-//! and its turns go into the title's look ([`hand_turn`], asked by
-//! `larp_hle::mouselook` through `vr::hand_turn` at each run of the look),
-//! 1:1, with the right stick on top. `LARP_VR_HAND_AIM=lt` gives them only
-//! while the left trigger (the title's aim) is held past a fifth.
+//! and the title's aim is brought to where it points ([`hand_turn`], asked
+//! by `larp_hle::mouselook` through `vr::hand_turn` at each run of the
+//! look), with the right stick turning the world on top.
+//! `LARP_VR_HAND_AIM=lt` follows the arm only while the left trigger (the
+//! title's aim) is held past a fifth. The aim's pitch is also pulled to the
+//! arm's own while the arm is still (`LARP_VR_HAND_PITCH_PULL=0` stops that).
 //!
 //! Not here: hand tracking (`XR_EXT_hand_tracking`), and a gun that follows
 //! the hand's position; the title aims along the camera only.
@@ -135,12 +137,13 @@ struct Hand {
     at: Instant,
 }
 
-/// The hand as last located, and the hand at the last run of the title's look.
+/// The hand as last located.
 static HAND: Mutex<Option<Hand>> = Mutex::new(None);
-static HAND_LAST: Mutex<Option<Hand>> = Mutex::new(None);
-/// The turn given to the look so far (heading, pitch; f32 bits), for a
-/// camera that is to stay with the head while the arm turns the aim.
+/// The turn given to the look so far (heading, pitch), for a camera that
+/// is to stay with the head while the arm turns the aim.
 static HAND_GIVEN: Mutex<[f32; 2]> = Mutex::new([0.0, 0.0]);
+/// `lt` mode and the left trigger is up (the arm is not followed by choice, not for lack of tracking).
+static HAND_RESTING: AtomicBool = AtomicBool::new(false);
 
 fn wrap(a: f32) -> f32 {
     let t = std::f32::consts::TAU;
@@ -148,25 +151,39 @@ fn wrap(a: f32) -> f32 {
     if a > t * 0.5 { a - t } else if a < -t * 0.5 { a + t } else { a }
 }
 
-/// The right hand's turn since the last run of the title's look, as
-/// (heading, pitch) in radians to add to the look's own (heading up is to
-/// the left, pitch up is up), once for each run. `None` when arm aiming is
-/// off, the controller is not tracked, or (`LARP_VR_HAND_AIM=lt`) the left
-/// trigger is not held; after a gap of 300 ms the first turn is nothing.
+/// What to add to the title's look at this run of it so its aim goes to
+/// where the right hand points: (heading, pitch) in radians (heading up is
+/// to the left, pitch up is up). `None` when there is nothing to add: arm
+/// aiming is off, the controller is not tracked (the aim then waits where
+/// it is), or (`LARP_VR_HAND_AIM=lt`) the left trigger is up and the aim is
+/// back along the body.
 ///
+/// `forward`: the room heading that looks along the body (free look's).
 /// `aim_pitch`: the pitch the title's aim has now (the camera's, before
-/// free look turns it), for `LARP_VR_HAND_PITCH_PULL=1`.
+/// free look turns it; up positive from the horizon), not finite when it
+/// is not known.
+///
+/// Only called when the turn will be applied: what has been given
+/// ([`hand_given`]) moves with every call.
 pub fn hand_turn(forward: f32, aim_pitch: f32) -> Option<[f32; 2]> {
     if hand_aim() == HandAim::Off {
         return None;
     }
-    let hand = (*HAND.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250);
-    let Some(hand) = hand else {
+    let hand = (*HAND.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250).map(|h| [h.yaw, h.pitch]);
+    let resting = HAND_RESTING.load(Ordering::Acquire);
+    let mut given = HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    aim_step(&mut given, hand, resting, forward, aim_pitch, pitch_pull())
+}
+
+/// [`hand_turn`] over plain values: `given` is what the look has had so
+/// far, `hand` the arm's (heading, pitch) in the room when it is followed,
+/// `resting` the `lt` mode with the trigger up.
+fn aim_step(given: &mut [f32; 2], hand: Option<[f32; 2]>, resting: bool, forward: f32, aim_pitch: f32, pull: bool) -> Option<[f32; 2]> {
+    let Some([yaw, pitch]) = hand else {
         // `lt` mode with the trigger up: the aim goes back to along the body (slowly; the view
         // does not move, the turn given is taken off it), so walking is where the head set out
         // facing and not where the arm last aimed. Not when tracking is lost: then it waits.
-        if HAND_RESTING.load(Ordering::Acquire) {
-            let mut given = HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+        if resting {
             let turn = (-given[0]).clamp(-0.04, 0.04);
             if turn.abs() < 1e-4 {
                 return None;
@@ -176,47 +193,42 @@ pub fn hand_turn(forward: f32, aim_pitch: f32) -> Option<[f32; 2]> {
         }
         return None;
     };
-    // Lead's change: the aim goes to where the arm points, not by the arm's turns alone.
-    // What the look has been given so far is brought to the arm's own heading (from
-    // `forward`, the room heading that looks along the body) and pitch, a quarter of a
-    // radian a run at most: a turn missed (the wheel open, tracking lost) is made up.
-    let mut given = HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
-    let want = [wrap(hand.yaw - forward), hand.pitch.clamp(-1.3, 1.3)];
+    // The aim goes to where the arm points, not by the arm's turns alone (the lead's change):
+    // what the look has been given so far is brought to the arm's own heading (from `forward`)
+    // and pitch, a quarter of a radian a run at most. A turn missed (the wheel open, tracking
+    // lost) is made up.
+    let want = [wrap(yaw - forward), pitch.clamp(-1.3, 1.3)];
     let turn = [wrap(want[0] - given[0]).clamp(-0.25, 0.25), (want[1] - given[1]).clamp(-0.25, 0.25)];
     *given = [wrap(given[0] + turn[0]), given[1] + turn[1]];
-    // What was given is not always what the title took: it limits the pitch, recoil and the
-    // stick's own up and down move it too, and the gun then sits above or below the arm for
-    // good. With LARP_VR_HAND_PITCH_PULL=1 the aim's real pitch is pulled to the arm's, slowly
-    // and only while the arm is nearly still (the pitch seen is a tick old). Off until a run
-    // has shown that `aim_pitch` is up-positive from the horizon like the arm's.
-    let pull = if pitch_pull() && turn[1].abs() < 0.005 && aim_pitch.is_finite() {
-        ((hand.pitch - aim_pitch) * 0.05).clamp(-0.01, 0.01)
+    // What was given is not always what the title took: it limits the pitch, and recoil and the
+    // stick's own up and down move it too; the gun would then sit above or below the arm for
+    // good. So the aim's real pitch is pulled to the arm's, slowly and only while the arm is
+    // nearly still (the pitch seen is a tick old). Not counted in `given`.
+    let pulled = if pull && turn[1].abs() < 0.005 && aim_pitch.is_finite() {
+        ((want[1] - aim_pitch) * 0.05).clamp(-0.01, 0.01)
     } else {
         0.0
     };
-    Some([turn[0], turn[1] + pull])
+    Some([turn[0], turn[1] + pulled])
 }
 
+/// On unless `LARP_VR_HAND_PITCH_PULL` is 0 / off / false / no.
 fn pitch_pull() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_VR_HAND_PITCH_PULL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+    *ON.get_or_init(|| !std::env::var("LARP_VR_HAND_PITCH_PULL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
 }
 
-/// `lt` mode and the left trigger is up (the arm is not followed by choice, not for lack of tracking).
-static HAND_RESTING: AtomicBool = AtomicBool::new(false);
-
-/// One run's turn from `was` to `now`: a quarter of a radian at most (a
-/// faster jump is the tracking, not the arm).
-#[allow(dead_code)]
-fn hand_step(was: Hand, now: Hand) -> [f32; 2] {
-    [wrap(now.yaw - was.yaw).clamp(-0.25, 0.25), (now.pitch - was.pitch).clamp(-0.25, 0.25)]
-}
-
-/// The title holds the camera at this run of its look: nothing was given,
-/// and the next turn starts afresh.
-pub fn hand_idle() {
-    if hand_aim() != HandAim::Off {
-        *HAND_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+/// The heading to use for a hand that points at `yaw`, `pitch`: its own,
+/// or past 75 degrees up or down, where a heading means little and jumps
+/// about, the last one it had below that (`held`).
+fn steady_yaw(held: &mut Option<f32>, yaw: f32, pitch: f32) -> f32 {
+    const STEEP: f32 = 1.309;
+    match *held {
+        Some(last) if pitch.abs() > STEEP => last,
+        _ => {
+            *held = Some(yaw);
+            yaw
+        }
     }
 }
 
@@ -256,8 +268,10 @@ fn grips(state: &mut [Grip; 2], shift: &mut bool, squeezed: [bool; 2], now: Inst
         match (state[hand].down, squeezed[hand]) {
             (None, true) => state[hand].down = Some(now),
             (Some(since), false) => {
-                // Let go before it was its button, and not as part of the shift: a tap.
-                if !state[hand].button && !*shift && now.duration_since(since) < GRIP_ALONE {
+                // Let go before it was its button, and not as part of the shift: a tap. However
+                // long it was down: a frame can come late, past GRIP_ALONE, and find it already up.
+                let _ = since;
+                if !state[hand].button && !*shift {
                     state[hand].tap_until = Some(now + GRIP_TAP);
                 }
                 // Its button for a moment only (let go just past GRIP_ALONE): kept up to a tap's length.
@@ -315,6 +329,8 @@ pub(crate) struct Input {
     /// The right hand's aim pose and its space (arm aiming only).
     aim: Option<(xr::Action<xr::Posef>, xr::Space)>,
     aim_tracked: bool,
+    /// The hand's last heading from below 75 degrees of pitch.
+    aim_yaw: Option<f32>,
     hands: [xr::Path; 2],
     focused: bool,
     /// Grips held, with hysteresis.
@@ -430,6 +446,7 @@ impl Input {
             haptics,
             aim,
             aim_tracked: false,
+            aim_yaw: None,
             hands: [path("/user/hand/left")?, path("/user/hand/right")?],
             focused: false,
             gripped: [false; 2],
@@ -589,8 +606,13 @@ impl Input {
             // Forward is the pose's -Z, as the head's is.
             let q = at.pose.orientation;
             let f = [-2.0 * (q.x * q.z + q.w * q.y), -2.0 * (q.y * q.z - q.w * q.x), -(1.0 - 2.0 * (q.x * q.x + q.y * q.y))];
-            f.iter().all(|v| v.is_finite()).then(|| Hand { yaw: (-f[0]).atan2(-f[2]), pitch: f[1].clamp(-1.0, 1.0).asin(), at: Instant::now() })
-        });
+            f.iter().all(|v| v.is_finite()).then(|| (f[1].clamp(-1.0, 1.0).asin(), (-f[0]).atan2(-f[2])))
+        })
+        .map(|(pitch, yaw)| Hand { yaw: steady_yaw(&mut self.aim_yaw, yaw, pitch), pitch, at: Instant::now() });
+        if hand.is_none() {
+            // Not followed: the next heading is the hand's own, whatever its pitch.
+            self.aim_yaw = None;
+        }
         if hand.is_some() != self.aim_tracked {
             self.aim_tracked = hand.is_some();
             tracing::info!(aiming = self.aim_tracked, "vr input: arm aim {}", if self.aim_tracked { "followed" } else { "not followed (not tracked, or the left trigger is up)" });
@@ -773,12 +795,102 @@ mod tests {
     }
 
     #[test]
-    fn hand_steps_wrap_and_are_limited() {
-        let at = Instant::now();
-        let hand = |yaw: f32, pitch: f32| Hand { yaw, pitch, at };
-        let step = hand_step(hand(3.1, 0.0), hand(-3.1, 0.05));
-        assert!((step[0] - (std::f32::consts::TAU - 6.2)).abs() < 1e-4 && (step[1] - 0.05).abs() < 1e-6);
-        assert_eq!(hand_step(hand(0.0, 0.0), hand(1.0, -1.0)), [0.25, -0.25]);
+    fn a_grip_let_go_just_past_the_wait_is_still_a_tap() {
+        // Down at 0, seen down at 145 (not yet its button), up at 155: a press all the same.
+        let out = run(&[(0, [true, false]), (145, [true, false]), (155, [false, false]), (260, [false, false]), (290, [false, false])]);
+        assert_eq!(out[1], (false, false, false));
+        assert_eq!(out[2], (true, false, false));
+        assert_eq!(out[3], (true, false, false));
+        assert_eq!(out[4], (false, false, false));
+        // And one frame only, long after: down at 0, next seen up at 400.
+        let out = run(&[(0, [false, true]), (400, [false, false]), (530, [false, false])]);
+        assert_eq!(out[1], (false, true, false));
+        assert_eq!(out[2], (false, false, false));
+    }
+
+    /// Runs of the look with the arm held at `hand`, the aim taking all it is given.
+    fn follow(given: &mut [f32; 2], hand: [f32; 2], forward: f32, runs: usize) -> [f32; 2] {
+        let mut sum = [0.0f32; 2];
+        for _ in 0..runs {
+            if let Some(turn) = aim_step(given, Some(hand), false, forward, f32::NAN, true) {
+                sum = [sum[0] + turn[0], sum[1] + turn[1]];
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn the_aim_goes_to_where_the_arm_points_from_the_bodys_forward() {
+        // The body looks along 0.5; the arm points 0.9 to the left of that and 0.3 up.
+        let mut given = [0.0, 0.0];
+        let first = aim_step(&mut given, Some([1.4, 0.3]), false, 0.5, f32::NAN, true).unwrap();
+        assert_eq!(first, [0.25, 0.25]);
+        let rest = follow(&mut given, [1.4, 0.3], 0.5, 10);
+        assert!((first[0] + rest[0] - 0.9).abs() < 1e-5 && (first[1] + rest[1] - 0.3).abs() < 1e-5);
+        assert!((given[0] - 0.9).abs() < 1e-5 && (given[1] - 0.3).abs() < 1e-5);
+        // Across the back: from 3.0 to -3.0 is the short way round (0.283 on), not 6 back.
+        let mut given = [3.0, 0.0];
+        let sum = follow(&mut given, [-3.0, 0.0], 0.0, 5);
+        assert!((sum[0] - (std::f32::consts::TAU - 6.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_rebase_starts_the_arm_from_the_aim_as_it_is() {
+        // After a rebase at aim pitch 0.2 the arm, pointing straight along the body at 0.2 up, adds nothing.
+        hand_rebase(0.2);
+        let mut given = hand_given();
+        assert_eq!(given, [0.0, 0.2]);
+        let turn = aim_step(&mut given, Some([0.7, 0.2]), false, 0.7, 0.2, true).unwrap();
+        assert!(turn[0].abs() < 1e-6 && turn[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn lt_let_go_brings_the_aim_back_along_the_body_and_lost_tracking_waits() {
+        let mut given = [0.5, 0.2];
+        // Tracking lost (not resting): nothing, and nothing changes.
+        assert_eq!(aim_step(&mut given, None, false, 0.0, 0.0, true), None);
+        assert_eq!(given, [0.5, 0.2]);
+        // The trigger up: back to 0 in heading, 0.04 a run, pitch left alone.
+        let mut sum = 0.0;
+        let mut runs = 0;
+        while let Some(turn) = aim_step(&mut given, None, true, 0.0, 0.0, true) {
+            assert!(turn[0] < 0.0 && turn[0] >= -0.04 && turn[1] == 0.0);
+            sum += turn[0];
+            runs += 1;
+            assert!(runs < 100);
+        }
+        assert!((sum + 0.5).abs() < 1e-3 && given[0].abs() < 1e-3 && given[1] == 0.2);
+        assert_eq!(runs, 13);
+    }
+
+    #[test]
+    fn the_aims_real_pitch_is_pulled_to_the_arms_only_while_the_arm_is_still() {
+        // Given matches the arm (0.3 up) but the title's aim sits at 0.1: pulled up, 0.01 a run at most.
+        let mut given = [0.0, 0.3];
+        let turn = aim_step(&mut given, Some([0.0, 0.3]), false, 0.0, 0.1, true).unwrap();
+        assert!((turn[1] - 0.01).abs() < 1e-6 && given[1] == 0.3);
+        // Close by: a twentieth of what is left.
+        let turn = aim_step(&mut given, Some([0.0, 0.3]), false, 0.0, 0.28, true).unwrap();
+        assert!((turn[1] - 0.001).abs() < 1e-6);
+        // The arm moving: no pull on top of its own turn.
+        let turn = aim_step(&mut given, Some([0.0, 0.4]), false, 0.0, 0.1, true).unwrap();
+        assert!((turn[1] - 0.1).abs() < 1e-6);
+        // Switched off, or the aim's pitch unknown: none.
+        let mut given = [0.0, 0.3];
+        assert_eq!(aim_step(&mut given, Some([0.0, 0.3]), false, 0.0, 0.1, false).unwrap()[1], 0.0);
+        assert_eq!(aim_step(&mut given, Some([0.0, 0.3]), false, 0.0, f32::NAN, true).unwrap()[1], 0.0);
+    }
+
+    #[test]
+    fn a_hand_pointing_nearly_straight_up_keeps_its_last_heading() {
+        let mut held = None;
+        assert_eq!(steady_yaw(&mut held, 0.4, 0.2), 0.4);
+        assert_eq!(steady_yaw(&mut held, 2.9, 1.4), 0.4);
+        assert_eq!(steady_yaw(&mut held, -1.0, -1.5), 0.4);
+        assert_eq!(steady_yaw(&mut held, 0.6, 1.2), 0.6);
+        // Followed afresh while already steep: its own heading, there is no other.
+        let mut held = None;
+        assert_eq!(steady_yaw(&mut held, 2.0, 1.4), 2.0);
     }
 
     #[test]
