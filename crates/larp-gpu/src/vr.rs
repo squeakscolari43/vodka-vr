@@ -796,6 +796,9 @@ struct Look {
     /// The camera of the last list submitted, until its present; and the one last placed.
     submitted: Option<Cam>,
     placed: Option<Cam>,
+    /// The camera placed before that one, and the pictures placed since `placed` came.
+    before: Option<Cam>,
+    step: u32,
     /// Squared misfit of the camera's turn against the turn given 0..4 runs back.
     misfit: [f32; LAGS],
     moved: f32,
@@ -816,6 +819,8 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     pending: Vec::new(),
     submitted: None,
     placed: None,
+    before: None,
+    step: 0,
     misfit: [0.0; LAGS],
     moved: 0.0,
     agree: 0.0,
@@ -956,13 +961,32 @@ fn place_now() -> Place {
     let driven = look.last.is_some_and(|h| h.at.elapsed().as_millis() < 300);
     // This picture's own camera: the one of the dispatch submitted since the last present, else the last placed.
     if let Some(cam) = look.submitted.take() {
+        look.before = look.placed;
         look.placed = Some(cam);
+        look.step = 0;
     }
+    look.step = look.step.saturating_add(1);
     let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400);
     if let (true, Some(cam)) = (driven, cam)
         && let Some(yaw) = cam.head_yaw
     {
         look.driving = true;
+        // FSR shows its generated pictures first, then the title's own: a generated one
+        // sits part of the way from the last frame's place to this frame's.
+        let generated = if crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr) { crate::dlssfg::generated_each() } else { 0 };
+        if generated > 0
+            && look.step <= generated
+            && let Some(before) = look.before.filter(|c| c.at.elapsed().as_millis() < 500)
+            && let Some(from) = before.head_yaw
+        {
+            let t = look.step as f32 / (generated + 1) as f32;
+            return Place::World {
+                yaw: from + wrap(yaw - from) * t,
+                pitch: before.pitch + (cam.pitch - before.pitch) * t,
+                fov: before.fov + (cam.fov - before.fov) * t,
+                aspect: cam.aspect,
+            };
+        }
         return Place::World { yaw, pitch: cam.pitch, fov: cam.fov, aspect: cam.aspect };
     }
     if look.driving || !look.screen_set() {
