@@ -16289,6 +16289,16 @@ impl Host {
             }
             crate::barriers::record_textures(list, &read);
             list.CopyResource(&back, copy_src);
+            // VR stereo (our fork, `crate::vr`, `LARP_VR_STEREO=1`): the two eye pictures, from
+            // the HUD-less scene now in `back` and its depth, with the planes over each.
+            if crate::vr::stereo() {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> = over.iter().map(|plane| (&plane.0.texture, plane.1)).collect();
+                if let Some(eyes) = crate::vr::record_eyes(self, list, &back, size, format, &planes) {
+                    copy.hold(eyes);
+                }
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }

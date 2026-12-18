@@ -681,7 +681,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 }
 
 fn wants_inputs() -> bool {
-    generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
+    generated_each() != 0
+        || crate::xefg::presents()
+        || crate::framewarp::wants_inputs()
+        || crate::dlss::nr::epoch() != 0
+        || crate::vr::stereo()
 }
 
 // CopyResource reads every mip, slice and plane. The submitted layout alone
@@ -910,7 +914,8 @@ pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
     let taken_later = crate::xefg::presents()
         || wanted().1 != 0
         || generated_each() != 0
-        || crate::framewarp::active();
+        || crate::framewarp::active()
+        || crate::vr::stereo();
     read_nr(&mut held(&SUBMITTED), taken_later, |i| {
         if i.nr_epoch != epoch {
             return None;
@@ -968,6 +973,25 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_at_output: i.vectors_at_output,
         camera,
     })
+}
+
+/// What VR stereo ([`crate::vr`], our fork) reads of the frame the title presents next.
+pub(crate) struct VrInputs {
+    pub(crate) depth: ID3D12Resource,
+    /// The part of the depth texture the frame uses.
+    pub(crate) render: [u32; 2],
+    pub(crate) view: View,
+    /// The share of the copies, held until the list that reads them has run.
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+
+/// The last submitted depth and camera, read and left in place (for Frame
+/// Warp or a generator at the same present). `None` without a camera.
+pub(crate) fn peek_for_vr() -> Option<VrInputs> {
+    let submitted = held(&SUBMITTED);
+    let i = submitted.as_ref()?.as_ref()?;
+    let view = i.camera.as_ref().and_then(|c| View::of(c, i))?;
+    Some(VrInputs { depth: i.copies.depth.clone(), render: i.render, view, hold: Box::new(i.copies.clone()) })
 }
 
 /// Takes the submitted upscaler depth + camera inputs for Reflex 2 Frame Warp
