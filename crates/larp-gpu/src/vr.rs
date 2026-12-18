@@ -202,12 +202,13 @@ struct Screen {
 /// it, VDXR answers XR_ERROR_CALL_ORDER_INVALID).
 const WAITING_MOST: usize = 1;
 
-/// Pictures go to the headset one a refresh, in step with its own frames
-/// (unless `LARP_VR_PACE=0`: then each as soon as it is made, and the
-/// runtime shows the newest at each refresh).
+/// `LARP_VR_PACE=1`: pictures go to the headset one a refresh, in step with
+/// its own frames. Off unless asked (not yet tried in the headset): each
+/// picture goes as soon as it is made, and the runtime shows the newest at
+/// each refresh. Either way the log says how many refreshes pictures stayed.
 fn pace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !["0", "off", "false", "no"].iter().any(|v| env_is("LARP_VR_PACE", v)))
+    *ON.get_or_init(|| env_on("LARP_VR_PACE"))
 }
 
 /// Pictures that were not shown: made while [`WAITING_MOST`] waited.
