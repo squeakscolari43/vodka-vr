@@ -704,6 +704,10 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // VR head-look (our fork) wants the frame's camera whatever generates frames.
+    if crate::vr::wants_camera() {
+        crate::vr::note_camera(CAMERA_SOURCE.get().and_then(|read| read()));
+    }
     if !wants_inputs() {
         return;
     }
