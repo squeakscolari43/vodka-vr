@@ -509,7 +509,7 @@ fn frames(
         let frame = waiter.wait()?;
         stream.begin()?;
         if let Some(input) = input.as_mut() {
-            input.sync(&instance, &vr.session);
+            input.sync(&instance, &vr.session, &vr.space, frame.predicted_display_time);
         }
         // The eyes' distance, for stereo.
         if stereo() {
@@ -1205,6 +1205,23 @@ pub fn head_turn() -> Option<[f32; 2]> {
     }
     look.ticks.push_back((head.yaw, turn[0]));
     Some(turn)
+}
+
+/// Arm aiming (`LARP_VR_HAND_AIM`, `vr_input.rs`): the right controller's
+/// turn since the last run of the title's look, to add to the look as the
+/// head's is in aim mode. Only with free look on: in aim mode the head has
+/// the aim. Called by `larp_hle::mouselook` on the title's thread.
+pub fn hand_turn() -> Option<[f32; 2]> {
+    if !enabled() || aim_mode() || !headlook().load(Ordering::Acquire) {
+        crate::vr_input::hand_idle();
+        return None;
+    }
+    crate::vr_input::hand_turn()
+}
+
+/// The title holds the camera at this run of its look: the arm's next turn starts afresh.
+pub fn hand_idle() {
+    crate::vr_input::hand_idle();
 }
 
 /// The title holds the camera at this run of its look (a cutscene, a

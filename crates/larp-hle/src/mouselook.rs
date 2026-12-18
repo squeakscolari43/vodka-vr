@@ -300,6 +300,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         if locked {
             discard_raw();
             larp_gpu::vr::head_idle();
+            larp_gpu::vr::hand_idle();
         }
         return;
     }
@@ -316,6 +317,24 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             *latch = (block as usize, now, now_ms, turn);
             turn
         }
+    };
+    // VR arm aiming (our fork, LARP_VR_HAND_AIM): the right controller's turn
+    // since the last tick, latched like the head's and added to it.
+    let hand = {
+        let now = now_us();
+        let mut latch = HAND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_block, last_us, last_ms, last_turn) = *latch;
+        if share_latched(last_block, block as usize, last_us, now, last_ms, now_ms) {
+            last_turn
+        } else {
+            let turn = larp_gpu::vr::hand_turn();
+            *latch = (block as usize, now, now_ms, turn);
+            turn
+        }
+    };
+    let head = match (head, hand) {
+        (Some(a), Some(b)) => Some([a[0] + b[0], a[1] + b[1]]),
+        (a, b) => a.or(b),
     };
 
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
@@ -386,6 +405,7 @@ struct TickLock {
 
 /// The head's turn of the last tick: the block it was first given to, when, and the turn.
 static HEAD_LATCH: std::sync::Mutex<(usize, u64, u32, Option<[f32; 2]>)> = std::sync::Mutex::new((0, 0, 0, None));
+static HAND_LATCH: std::sync::Mutex<(usize, u64, u32, Option<[f32; 2]>)> = std::sync::Mutex::new((0, 0, 0, None));
 
 static TICK_LOCK: std::sync::Mutex<TickLock> = std::sync::Mutex::new(TickLock::NEW);
 
