@@ -300,7 +300,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         if locked {
             discard_raw();
             larp_gpu::vr::head_idle();
-            larp_gpu::vr::hand_idle();
         }
         return;
     }
@@ -318,8 +317,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             turn
         }
     };
-    // VR arm aiming (our fork, LARP_VR_HAND_AIM): the right controller's turn
-    // since the last tick, latched like the head's and added to it.
+    // VR arm aiming (our fork, LARP_VR_HAND_AIM): what brings the aim to where
+    // the right controller points, latched like the head's and added to it.
+    // Not asked for while the weapon wheel or one of the title's menus is up
+    // (the right stick and the cursor are theirs): asking counts the turn as
+    // given, so it is asked only when it will be applied. The arm's move in
+    // the meantime is made up once the wheel or menu is gone.
     let hand = {
         let now = now_us();
         let mut latch = HAND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,7 +330,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         if share_latched(last_block, block as usize, last_us, now, last_ms, now_ms) {
             last_turn
         } else {
-            let turn = larp_gpu::vr::hand_turn();
+            let turn = if radial_wheel_active() || menu_or_paused().is_some() { None } else { larp_gpu::vr::hand_turn() };
             *latch = (block as usize, now, now_ms, turn);
             turn
         }

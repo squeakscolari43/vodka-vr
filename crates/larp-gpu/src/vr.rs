@@ -1467,19 +1467,15 @@ pub fn head_turn() -> Option<[f32; 2]> {
 /// the aim. Called by `larp_hle::mouselook` on the title's thread.
 pub fn hand_turn() -> Option<[f32; 2]> {
     if !enabled() || aim_mode() || !headlook().load(Ordering::Acquire) {
-        crate::vr_input::hand_idle();
         return None;
     }
     let (forward, aim_pitch) = {
         let look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
-        (look.forward, look.aim_pitch)
+        // The aim's pitch as `head_view` last saw it; not known when that was a while ago.
+        let fresh = look.last.is_some_and(|h| h.at.elapsed().as_millis() < 300);
+        (look.forward, if fresh { look.aim_pitch } else { f32::NAN })
     };
     crate::vr_input::hand_turn(forward, aim_pitch)
-}
-
-/// The title holds the camera at this run of its look: the arm's next turn starts afresh.
-pub fn hand_idle() {
-    crate::vr_input::hand_idle();
 }
 
 /// The title holds the camera at this run of its look (a cutscene, a
@@ -1779,13 +1775,18 @@ float4 eye(float4 at : SV_Position) : SV_Target {
         return scene.SampleLevel(smooth, uv, 0);
     }
     // Gather: the nearest surface along the row that lands on this pixel.
-    const int N = 32;
-    float stepu = 2.0 * max_shift / N;
+    // Only as far as a point can have come: from the shift of the farthest to that of the nearest.
+    const int FULL = 32;
+    float stepu = 2.0 * max_shift / FULL;
+    float s0 = shift_of(0.0);
+    float s1 = shift_of(max_nearness);
+    float first = uv.x - max(s0, s1) - stepu;
+    int N = clamp(int(ceil(abs(s1 - s0) / stepu)) + 2, 2, FULL);
     float tolerance = 0.6 * stepu + 1.0 / out_size.x;
     float best = -1.0;
     float farthest = max_nearness;
     [loop] for (int i = 0; i <= N; i++) {
-        float u = uv.x - max_shift + stepu * i;
+        float u = first + stepu * i;
         float n = nearness_at(u, uv.y);
         farthest = min(farthest, n);
         if (abs(u + shift_of(n) - uv.x) <= tolerance && n > best) {
@@ -1800,7 +1801,7 @@ float4 eye(float4 at : SV_Position) : SV_Target {
         float least = 1e9;
         float from = uv.x - shift_of(farthest);
         [loop] for (int k = 0; k <= N; k++) {
-            float uk = uv.x - max_shift + stepu * k;
+            float uk = first + stepu * k;
             float nk = nearness_at(uk, uv.y);
             float off = abs(uk + shift_of(nk) - uv.x);
             if (nk <= limit && off < least) {
@@ -2059,6 +2060,7 @@ pub(crate) fn record_eyes(
     size: [u32; 2],
     format: DXGI_FORMAT,
     planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+    after_generator: bool,
 ) -> Option<Box<dyn std::any::Any + Send>> {
     if !stereo() {
         return None;
@@ -2087,7 +2089,7 @@ pub(crate) fn record_eyes(
     }
     let e = guard.as_mut()?;
     // The frame's depth and camera, if the upscaler had them.
-    let (inputs, mut why) = match crate::dlssfg::peek_for_vr() {
+    let (inputs, mut why) = match crate::dlssfg::peek_for_vr(after_generator) {
         // The same dispatch seen at many presents is an old one (a menu over nothing new):
         // frame generation shows up to four pictures to a frame.
         Ok(i) => {
