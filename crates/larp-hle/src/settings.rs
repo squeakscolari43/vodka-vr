@@ -261,7 +261,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        // VR fork: whole degrees across, 70 to 150 (`LARP_FIRST_PERSON_FOV`).
+        Target::FirstPersonFov => text.trim().parse::<u32>().ok().filter(|v| (70..=150).contains(v)).map(f64::from),
+        Target::NeuralRendering | Target::NeuralRenderingScale => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),

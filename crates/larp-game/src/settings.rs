@@ -722,7 +722,7 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
-        env: Some("LARP_FIRST_PERSON_FOV"),
+        env: None,
     },
     Setting {
         key: "taa",
