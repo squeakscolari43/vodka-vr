@@ -173,7 +173,12 @@ float4 texel(float4 at : SV_Position) : SV_Target {
 /// The headset's screen: its OpenXR swapchain and what the present path
 /// draws into it.
 struct Screen {
-    swapchain: xr::Swapchain<xr::D3D12>,
+    chain: Chain,
+    /// Which screen this is: an image taken of one is not given back to another ([`Taken`]).
+    id: u64,
+    /// Shared with each [`Taken`] of this screen until its list has gone to the
+    /// queue (or will not): a retired screen waits for them all ([`reap`]).
+    out: Arc<()>,
     images: Vec<ID3D12Resource>,
     /// One eye's size; the swapchain is `eyes` times as wide.
     width: u32,
@@ -215,15 +220,174 @@ fn pace() -> bool {
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 impl Screen {
-    /// Gives back the image acquired last, which nothing was drawn into.
-    fn give_back(&mut self) {
+    /// Gives back the image waited for last, which nothing was drawn into.
+    /// It is the one the runtime shows from here on, whatever it holds: the
+    /// loop shows no layer until a drawn one follows (`vr.shown`).
+    fn give_back(&mut self, vr: &Vr) {
         if pace() {
             // Images are released oldest first: this one goes in its turn, unshown.
             self.waiting.push_back(None);
         } else {
-            let _ = self.swapchain.release_image();
+            self.chain.release();
+            vr.shown.store(false, Ordering::Release);
         }
     }
+}
+
+/// The headset's swapchain and which of its images are out. The `openxr`
+/// crate's own acquire, wait and release are not used: its `wait_image`
+/// answers a timeout (XR_TIMEOUT_EXPIRED, a success code) as if the image
+/// were ready, and a failed release leaves it asserting at the next wait.
+struct Chain {
+    swapchain: xr::Swapchain<xr::D3D12>,
+    /// An image acquired and not yet waited for with success: its index.
+    /// It is waited for again before another is acquired (the runtime
+    /// waits for and releases images oldest first).
+    acquired: Option<u32>,
+    /// An image waited for and not yet released: the one drawn into.
+    held: bool,
+    /// A call failed: nothing more is asked of this swapchain, and the
+    /// screen is retired ([`retire`]).
+    broken: bool,
+}
+
+/// What [`Chain::take`] found.
+enum Got {
+    /// The image to draw into, waited for.
+    Image(usize),
+    /// None now (the compositor still reads the image, or all are out): this picture is not shown.
+    NotReady,
+    /// The swapchain failed.
+    Broken,
+}
+
+/// How long a present waits for the compositor to let go of an image.
+const IMAGE_WAIT_NS: i64 = 2_000_000;
+
+impl Chain {
+    fn new(swapchain: xr::Swapchain<xr::D3D12>) -> Chain {
+        Chain { swapchain, acquired: None, held: false, broken: false }
+    }
+
+    /// The next image to draw into: acquired (unless one acquired before
+    /// still waits) and waited for, shortly.
+    fn take(&mut self) -> Got {
+        if self.broken {
+            return Got::Broken;
+        }
+        if self.held {
+            // One image waited for and not released at a time.
+            return Got::NotReady;
+        }
+        let fp = self.swapchain.instance().fp();
+        let raw = self.swapchain.as_raw();
+        if self.acquired.is_none() {
+            let mut index = 0u32;
+            // SAFETY: a live swapchain; the runtime writes the index.
+            let got = unsafe { (fp.acquire_swapchain_image)(raw, std::ptr::null(), &mut index) };
+            // (None is out here, so even XR_ERROR_CALL_ORDER_INVALID is a failure.)
+            if got.into_raw() < 0 {
+                tracing::warn!(result = ?got, "vr: no swapchain image acquired");
+                self.broken = true;
+                return Got::Broken;
+            }
+            self.acquired = Some(index);
+        }
+        let info = xr::sys::SwapchainImageWaitInfo {
+            ty: xr::sys::SwapchainImageWaitInfo::TYPE,
+            next: std::ptr::null_mut(),
+            timeout: xr::Duration::from_nanos(IMAGE_WAIT_NS),
+        };
+        // SAFETY: a live swapchain with an image acquired and not waited for.
+        let waited = unsafe { (fp.wait_swapchain_image)(raw, &info) };
+        if waited == xr::sys::Result::TIMEOUT_EXPIRED {
+            // Still the compositor's: the same image is waited for again at the next picture.
+            return Got::NotReady;
+        }
+        if waited.into_raw() < 0 {
+            tracing::warn!(result = ?waited, "vr: swapchain image not waited for");
+            self.broken = true;
+            return Got::Broken;
+        }
+        self.held = true;
+        Got::Image(self.acquired.take().unwrap_or(0) as usize)
+    }
+
+    /// Releases the image waited for. False if there was none or the
+    /// runtime refused: the swapchain is broken then.
+    fn release(&mut self) -> bool {
+        if self.broken || !self.held {
+            return false;
+        }
+        self.held = false;
+        // SAFETY: a live swapchain with an image waited for.
+        let released = unsafe { (self.swapchain.instance().fp().release_swapchain_image)(self.swapchain.as_raw(), std::ptr::null()) };
+        if released.into_raw() < 0 {
+            tracing::warn!(result = ?released, "vr: swapchain image not released; the headset screen is made again");
+            self.broken = true;
+            return false;
+        }
+        true
+    }
+}
+
+/// A screen no longer used, kept until no list can still use it (lists
+/// draw into its images and read its mirror, views and pipeline): until
+/// every [`Taken`] of it is done, which is when its list has gone to the
+/// queue, and then until the graphics queue has passed a fence signalled
+/// after that. Never by time alone.
+struct Retired {
+    screen: Screen,
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    /// The fence's value signalled behind the screen's last list; `None` until no [`Taken`] is out.
+    value: Option<u64>,
+}
+
+// SAFETY: as `Screen`.
+unsafe impl Send for Retired {}
+
+static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
+static RETIRE_VALUE: AtomicU64 = AtomicU64::new(0);
+
+/// Takes `screen` out of use: destroyed by [`reap`] once nothing uses it.
+fn retire(vr: &Vr, screen: Screen) {
+    vr.shown.store(false, Ordering::Release);
+    let Some(fence) = vr.fence.clone() else {
+        // No fence to know by when the queue is done with it: it is kept for the run.
+        std::mem::forget(screen);
+        return;
+    };
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(Retired { screen, queue: vr.queue.clone(), fence, value: None });
+}
+
+/// Destroys the retired screens nothing uses any more.
+fn reap() {
+    let done: Vec<Retired> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            return;
+        }
+        for r in retired.iter_mut() {
+            // Its last list is on the queue (no `Taken` holds a share): the fence goes behind it.
+            if r.value.is_none() && Arc::strong_count(&r.screen.out) == 1 {
+                let value = RETIRE_VALUE.fetch_add(1, Ordering::Relaxed) + 1;
+                // SAFETY: the layer's graphics queue and a fence of ours.
+                if unsafe { r.queue.Signal(&r.fence, value) }.is_ok() {
+                    r.value = Some(value);
+                }
+            }
+        }
+        // (A removed device completes every fence.)
+        // SAFETY: a fence of ours.
+        let (done, kept) = std::mem::take(&mut *retired)
+            .into_iter()
+            .partition(|r| r.value.is_some_and(|value| unsafe { r.fence.GetCompletedValue() } >= value));
+        *retired = kept;
+        done
+    };
+    // Destroyed outside the lock: the runtime's swapchain goes here.
+    drop(done);
 }
 
 // SAFETY: D3D12 objects are free-threaded; the swapchain is used under the mutex only.
@@ -248,6 +412,12 @@ struct Vr {
     pictures: AtomicU64,
     /// Where the picture last handed over sits (set under `screen`'s lock).
     place: Mutex<Place>,
+    /// The runtime wants pictures (`should_render` of the loop's last frame): while it does not
+    /// (the headset is off the head, the session only SYNCHRONIZED), presents make none.
+    rendering: AtomicBool,
+    /// The graphics queue the session was made with, and a fence of ours on it ([`retire`]).
+    queue: ID3D12CommandQueue,
+    fence: Option<ID3D12Fence>,
 }
 
 // SAFETY: as above; the session is thread-safe by the openxr crate's design.
@@ -443,7 +613,12 @@ fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> anyhow::Result<Ar
         ended: AtomicBool::new(false),
         pictures: AtomicU64::new(0),
         place: Mutex::new(Place::Screen { yaw: 0.0 }),
+        rendering: AtomicBool::new(false),
+        queue: queue.clone(),
+        // SAFETY: plain object creation.
+        fence: unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok(),
     });
+    new_session();
     let looped = vr.clone();
     std::thread::Builder::new().name("vr frames".into()).spawn(move || {
         if let Err(e) = frames(&looped, instance, waiter, stream, head) {
@@ -451,9 +626,32 @@ fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> anyhow::Result<Ar
         }
         looped.ended.store(true, Ordering::Release);
         looped.running.store(false, Ordering::Release);
+        looped.rendering.store(false, Ordering::Release);
+        // Its screen goes once the lists that draw into it have run, not with the session's last holder.
+        if let Some(screen) = looped.screen.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            retire(&looped, screen);
+        }
     })?;
     tracing::info!(format = format.0, "vr: headset session made; the screen shows once the runtime starts it");
     Ok(vr)
+}
+
+/// A new headset session: what was gathered for the last one's pictures
+/// (the look's ticks and cameras, eye pictures not yet shown) is not of it.
+fn new_session() {
+    *HEAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    FRESH.store(false, Ordering::Release);
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    look.last = None;
+    look.ticks.clear();
+    look.pitches.clear();
+    look.cam = None;
+    look.pending.clear();
+    look.submitted = None;
+    look.placed = None;
+    look.before = None;
+    look.driving = false;
+    look.said = None;
 }
 
 /// The headset's frame loop: events, then a frame at the headset's rate
@@ -492,6 +690,7 @@ fn frames(
                         }
                         xr::SessionState::STOPPING => {
                             vr.running.store(false, Ordering::Release);
+                            vr.rendering.store(false, Ordering::Release);
                             vr.session.end()?;
                         }
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => return Ok(()),
@@ -508,6 +707,8 @@ fn frames(
         }
         let frame = waiter.wait()?;
         stream.begin()?;
+        vr.rendering.store(frame.should_render, Ordering::Release);
+        reap();
         if let Some(input) = input.as_mut() {
             input.sync(&instance, &vr.session, &vr.space, frame.predicted_display_time);
         }
@@ -549,29 +750,44 @@ fn frames(
         let mut screen = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
         // Paced: the next waiting picture goes to the runtime now, one a refresh.
         let mut fresh = 0u64;
+        if !vr.shown.load(Ordering::Acquire) {
+            // No picture shows (none yet, or the screen was replaced): the next goes at once.
+            pacing.held = 0;
+        }
         if let Some(s) = screen.as_mut() {
             // Not before the picture now shown has stayed its refreshes ([`Pacing::least`]).
             while pacing.due() && let Some(waiting) = s.waiting.front().copied() {
-                if let Err(e) = s.swapchain.release_image() {
-                    tracing::warn!(error = %e, "vr: swapchain image not released");
+                if !s.chain.release() {
                     break;
                 }
                 s.waiting.pop_front();
-                // (One nothing was drawn into goes unshown: the next one with it.)
-                if let Some(place) = waiting {
-                    *vr.place.lock().unwrap_or_else(|e| e.into_inner()) = place;
-                    vr.shown.store(true, Ordering::Release);
-                    fresh = 1;
-                    break;
+                match waiting {
+                    Some(place) => {
+                        *vr.place.lock().unwrap_or_else(|e| e.into_inner()) = place;
+                        vr.shown.store(true, Ordering::Release);
+                        fresh = 1;
+                        break;
+                    }
+                    // Nothing was drawn into it, and it is the image the runtime shows now: no
+                    // layer until a drawn one follows (none waits behind it: one waits at most).
+                    None => vr.shown.store(false, Ordering::Release),
                 }
             }
+        }
+        // A swapchain that failed goes; the next picture makes another.
+        if screen.as_ref().is_some_and(|s| s.chain.broken)
+            && let Some(old) = screen.take()
+        {
+            retire(vr, old);
         }
         if !pace() {
             let handed = vr.pictures.load(Ordering::Relaxed);
             fresh = handed.saturating_sub(pacing.handed);
             pacing.handed = handed;
         }
-        pacing.refresh(fresh, vr.pictures.load(Ordering::Relaxed), frame.predicted_display_period.as_nanos());
+        if frame.should_render {
+            pacing.refresh(fresh, vr.pictures.load(Ordering::Relaxed), frame.predicted_display_period.as_nanos());
+        }
         match screen.as_ref() {
             Some(s) if frame.should_render && vr.shown.load(Ordering::Acquire) => {
                 let place = *vr.place.lock().unwrap_or_else(|e| e.into_inner());
@@ -616,7 +832,7 @@ fn frames(
                     }
                 };
                 let rect = |eye: u32| {
-                    xr::SwapchainSubImage::new().swapchain(&s.swapchain).image_rect(xr::Rect2Di {
+                    xr::SwapchainSubImage::new().swapchain(&s.chain.swapchain).image_rect(xr::Rect2Di {
                         offset: xr::Offset2Di { x: (eye * s.width) as i32, y: 0 },
                         extent: xr::Extent2Di { width: s.width as i32, height: s.height as i32 },
                     })
@@ -822,7 +1038,9 @@ fn make_screen(vr: &Vr, device: &ID3D12Device, width: u32, height: u32, eyes: u3
         );
         let pipeline = pipeline(device, &vr.root, vr.format)?;
         tracing::info!(width, height, eyes, source = source.0, images = images.len(), "vr: headset screen made");
-        Ok(Screen { swapchain, images, width, height, eyes, source, mirror, rtvs, rtv_step, srv, pipeline, waiting: VecDeque::new() })
+        static IDS: AtomicU64 = AtomicU64::new(0);
+        let id = IDS.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Screen { chain: Chain::new(swapchain), id, out: Arc::new(()), images, width, height, eyes, source, mirror, rtvs, rtv_step, srv, pipeline, waiting: VecDeque::new() })
     }
 }
 
@@ -848,6 +1066,11 @@ fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, from: D3
 /// once the list that draws into it has been sent ([`Taken::release`]).
 pub(crate) struct Taken {
     vr: Arc<Vr>,
+    /// The screen the image is of ([`Screen::id`]): gone by the time of the release, nothing is released.
+    screen: u64,
+    /// The screen's share ([`Screen::out`]): a retired screen is not destroyed while this lives.
+    #[allow(dead_code)]
+    out: Arc<()>,
     place: Place,
 }
 
@@ -856,8 +1079,8 @@ impl Taken {
     /// the image goes back to the runtime (it must), uncounted.
     pub(crate) fn discard(self) {
         let mut screen = self.vr.screen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = screen.as_mut() {
-            s.give_back();
+        if let Some(s) = screen.as_mut().filter(|s| s.id == self.screen) {
+            s.give_back(&self.vr);
         }
     }
 
@@ -866,7 +1089,7 @@ impl Taken {
     /// to the runtime.
     pub(crate) fn release(self) {
         let mut screen = self.vr.screen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = screen.as_mut() {
+        if let Some(s) = screen.as_mut().filter(|s| s.id == self.screen) {
             if pace() {
                 // The headset's loop releases it, one picture a refresh.
                 s.waiting.push_back(Some(self.place));
@@ -877,17 +1100,17 @@ impl Taken {
                 rate(n);
                 return;
             }
-            match s.swapchain.release_image() {
-                Ok(()) => {
-                    *self.vr.place.lock().unwrap_or_else(|e| e.into_inner()) = self.place;
-                    self.vr.shown.store(true, Ordering::Release);
-                    let n = self.vr.pictures.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n % 3000 == 0 {
-                        tracing::info!(pictures = n, "vr: pictures handed to the headset");
-                    }
-                    rate(n);
+            if s.chain.release() {
+                *self.vr.place.lock().unwrap_or_else(|e| e.into_inner()) = self.place;
+                self.vr.shown.store(true, Ordering::Release);
+                let n = self.vr.pictures.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 3000 == 0 {
+                    tracing::info!(pictures = n, "vr: pictures handed to the headset");
                 }
-                Err(e) => tracing::warn!(error = %e, "vr: swapchain image not released"),
+                rate(n);
+            } else if let Some(old) = screen.take() {
+                // The swapchain failed: it goes, and the next picture makes another.
+                retire(&self.vr, old);
             }
         }
     }
@@ -902,7 +1125,10 @@ fn rate(n: u64) {
     match *since {
         Some((at, from)) => {
             let secs = now.duration_since(at).as_secs_f64();
-            if secs >= 5.0 {
+            if n < from {
+                // A new session counts from nothing again.
+                *since = Some((now, n));
+            } else if secs >= 5.0 {
                 let fps = (n - from) as f64 / secs;
                 let generated = crate::dlssfg::running().map_or("none", |g| g.name());
                 tracing::info!("vr: {fps:.1} pictures a second to the headset (frame generation: {generated})");
@@ -929,18 +1155,43 @@ pub(crate) fn record(
     if !enabled() {
         return None;
     }
+    // (Before the session is asked for: a session that ended leaves its screen here.)
+    reap();
     let vr = vr(device, queue)?;
-    if !vr.running.load(Ordering::Acquire) {
+    let eyes = if stereo() { 2 } else { 1 };
+    // This present's eye pictures, if the stereo pass made them (taken even where the picture is not shown).
+    let fresh = eyes == 2 && FRESH.swap(false, Ordering::AcqRel);
+    // Not while the runtime wants no pictures (the headset off the head, the session only
+    // SYNCHRONIZED): it gives no image back then, and each present would wait for one.
+    if !vr.running.load(Ordering::Acquire) || !vr.rendering.load(Ordering::Acquire) {
         return None;
     }
-    let eyes = if stereo() { 2 } else { 1 };
-    // This present's eye pictures, if the stereo pass made them.
-    let fresh = eyes == 2 && FRESH.swap(false, Ordering::AcqRel);
-    let mut guard = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(|s| (s.width, s.height, s.eyes, s.source) != (size[0], size[1], eyes, format)) {
-        // Another size or format: a new swapchain. The loop shows nothing until it has a picture.
-        vr.shown.store(false, Ordering::Release);
-        *guard = None;
+    // The headset's loop holds the screen while it ends a frame: this present waits for it
+    // shortly, and its picture is not shown if that is not enough.
+    let mut guard = {
+        let until = Instant::now() + std::time::Duration::from_millis(2);
+        loop {
+            match vr.screen.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => std::thread::yield_now(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
+        }
+    };
+    // Again under the lock: the loop takes the screen away under it when the session ends.
+    if vr.ended.load(Ordering::Acquire) || !vr.running.load(Ordering::Acquire) || !vr.rendering.load(Ordering::Acquire) {
+        return None;
+    }
+    if guard.as_ref().is_some_and(|s| s.chain.broken || (s.width, s.height, s.eyes, s.source) != (size[0], size[1], eyes, format))
+        && let Some(old) = guard.take()
+    {
+        // Another size or format, or a swapchain that failed: a new one. The loop shows
+        // nothing until it has a picture; the old one goes when the queue is done with it.
+        retire(&vr, old);
     }
     if guard.is_none() {
         match make_screen(&vr, device, size[0], size[1], eyes, format) {
@@ -960,26 +1211,26 @@ pub(crate) fn record(
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let index = match s.swapchain.acquire_image() {
-        Ok(i) => i as usize,
-        Err(e) => {
-            tracing::debug!(error = %e, "vr: no swapchain image");
+    let index = match s.chain.take() {
+        Got::Image(index) => index,
+        Got::NotReady => {
+            // Nothing is drawn or released before a wait that succeeds: the image acquired
+            // is waited for again at the next picture.
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Got::Broken => {
+            if let Some(old) = guard.take() {
+                retire(&vr, old);
+            }
             return None;
         }
     };
-    if let Err(e) = s.swapchain.wait_image(xr::Duration::from_nanos(100_000_000)) {
-        // An acquired image must still be released; this one shows what it held.
-        // Acquired and not waited for: it cannot be released (the crate asserts). The
-        // swapchain goes, and the next picture makes another.
-        tracing::warn!(error = %e, "vr: swapchain image not waited for; the headset screen is made again");
-        vr.shown.store(false, Ordering::Release);
-        *guard = None;
-        return None;
-    }
     if index >= s.images.len() {
-        s.give_back();
+        s.give_back(&vr);
         return None;
     }
+    let (screen, out) = (s.id, s.out.clone());
     let mode: u32 = if crate::hdr::hdr_active() {
         if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 2 } else { 1 }
     } else {
@@ -1031,7 +1282,7 @@ pub(crate) fn record(
     }
     drop(guard);
     let place = place_now(picture);
-    Some(Taken { vr, place })
+    Some(Taken { vr, screen, out, place })
 }
 
 // ---- Head-look (stage 2) ----
@@ -1813,7 +2064,8 @@ pub(crate) fn record_eyes(
         return None;
     }
     let vr = match &*STATE.lock().unwrap_or_else(|e| e.into_inner()) {
-        State::Ready(vr) if vr.running.load(Ordering::Acquire) => vr.clone(),
+        // (Not while the runtime wants no pictures: `record` shows none then.)
+        State::Ready(vr) if vr.running.load(Ordering::Acquire) && vr.rendering.load(Ordering::Acquire) => vr.clone(),
         _ => return None,
     };
     let device = &host.device;
