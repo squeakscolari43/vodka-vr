@@ -807,8 +807,13 @@ pub fn head_turn() -> Option<[f32; 2]> {
             let dt = last.at.elapsed().as_secs_f32().min(0.1);
             let mut pitch = head.pitch - last.pitch;
             // The camera's pitch is pulled to the head's, so the horizon stays level with the room's.
+            // Only while the head is nearly still and past a half-degree deadband: the camera
+            // seen is a few frames old, and pulling during a turn overshoots (Astra's review).
             if let Some(cam) = look.cam.filter(|c| c.at.elapsed().as_millis() < 300) {
-                pitch += ((head.pitch - cam.pitch) * 2.0 * dt).clamp(-0.6 * dt, 0.6 * dt);
+                let off = head.pitch - cam.pitch;
+                if pitch.abs() < 0.004 && off.abs() > 0.009 {
+                    pitch += (off * 2.0 * dt).clamp(-0.6 * dt, 0.6 * dt);
+                }
             }
             [wrap(head.yaw - last.yaw).clamp(-0.8, 0.8), pitch.clamp(-0.8, 0.8)]
         }
@@ -855,8 +860,11 @@ pub(crate) fn note_camera(camera: Option<crate::dlssfg::Camera>) {
                 }
                 look.moved = look.moved * 0.995 + energy;
                 if look.moved > 0.02 {
+                    // Changed only for a lag that fits clearly better (5%) than the one in use.
                     let best = (0..LAGS).min_by(|a, b| look.misfit[*a].total_cmp(&look.misfit[*b])).unwrap_or(1);
-                    look.lag = best;
+                    if look.misfit[best] < look.misfit[look.lag] * 0.95 {
+                        look.lag = best;
+                    }
                 }
                 let lag = lag_fixed().unwrap_or(look.lag);
                 look.agree = look.agree * 0.995 + turned * given[lag];
