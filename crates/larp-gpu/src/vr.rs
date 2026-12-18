@@ -288,6 +288,8 @@ fn frames(
     let distance = env_f32("LARP_VR_DISTANCE", 3.0).max(0.3);
     let width_m = env_f32("LARP_VR_WIDTH", 4.0).max(0.1);
     let lift = env_f32("LARP_VR_HEIGHT", 0.0);
+    // The hand controllers as a gamepad (`vr_input.rs`; off unless LARP_VR_CONTROLLERS=1).
+    let mut input = crate::vr_input::Input::new(&instance, &vr.session);
     let mut events = xr::EventDataBuffer::new();
     loop {
         while let Some(event) = instance.poll_event(&mut events)? {
@@ -295,6 +297,9 @@ fn frames(
                 xr::Event::SessionStateChanged(e) => {
                     let state = e.state();
                     tracing::info!(state = ?state, "vr: session state");
+                    if let Some(input) = input.as_mut() {
+                        input.state(state);
+                    }
                     match state {
                         xr::SessionState::READY => {
                             vr.session.begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
@@ -318,6 +323,9 @@ fn frames(
         }
         let frame = waiter.wait()?;
         stream.begin()?;
+        if let Some(input) = input.as_mut() {
+            input.sync(&instance, &vr.session);
+        }
         // The head, for the title's look and for where the picture sits.
         let mut eye = [0.0f32; 3];
         if let Ok(at) = head.locate(&space, frame.predicted_display_time)
