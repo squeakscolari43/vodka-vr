@@ -1219,8 +1219,11 @@ pub fn hand_turn() -> Option<[f32; 2]> {
         crate::vr_input::hand_idle();
         return None;
     }
-    let forward = LOOK.lock().unwrap_or_else(|e| e.into_inner()).forward;
-    crate::vr_input::hand_turn(forward)
+    let (forward, aim_pitch) = {
+        let look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        (look.forward, look.aim_pitch)
+    };
+    crate::vr_input::hand_turn(forward, aim_pitch)
 }
 
 /// The title holds the camera at this run of its look: the arm's next turn starts afresh.
