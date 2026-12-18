@@ -17,10 +17,14 @@
 //! - `LARP_VR_HEIGHT` metres the screen's centre sits above (+) or below (-)
 //!   the eyes (default 0.0).
 //!
-//! The picture reaches the headset only on the presentation paths that come
-//! through [`crate::host::Host::present`]'s own copy: with DLSS or XeSS frame
-//! generation on, the generator presents and the headset shows nothing (a
-//! warning says so once). Turn frame generation off for the headset.
+//! The picture reaches the headset on the presentation paths that come
+//! through the layer's own copies: [`crate::host::Host::present`]'s, and with
+//! frame generation, FSR's (`crate::dlssfg`, `Presenting::show`), which shows
+//! every picture, the generated ones included, and copies each to the
+//! headset too. With VR on, FSR is the generator whatever is asked (DLSS and
+//! XeSS generate inside their own swap chains, which the headset copy cannot
+//! reach): `LARP_FRAME_GENERATION=2x` gives the headset about twice the
+//! title's frames.
 //!
 //! Head-look (stage 2): with `LARP_VR_HEADLOOK=1` the head's turns go into
 //! the title's look (`larp_hle::mouselook` asks [`head_turn`] at each run of
@@ -67,12 +71,13 @@ pub fn enabled() -> bool {
 
 /// Said once when frame generation presents and the headset gets nothing.
 pub(crate) fn note_frame_generation() {
-    if !enabled() {
+    // FSR's presents copy to the headset themselves.
+    if !enabled() || crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr) {
         return;
     }
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!("vr: frame generation presents on its own, the headset screen gets no pictures; turn frame generation off for VR");
+        tracing::warn!("vr: a generator other than FSR presents on its own, the headset screen gets no pictures");
     }
 }
 
@@ -580,6 +585,15 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    /// The list that was to draw into the image did not go to the queue:
+    /// the image goes back to the runtime (it must), uncounted.
+    pub(crate) fn discard(self) {
+        let mut screen = self.vr.screen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = screen.as_mut() {
+            let _ = s.swapchain.release_image();
+        }
+    }
+
     /// The list that draws the picture into the image has gone to the
     /// graphics queue (the one the session was made with): hand the image
     /// to the runtime.
@@ -594,10 +608,31 @@ impl Taken {
                     if n == 1 || n % 3000 == 0 {
                         tracing::info!(pictures = n, "vr: pictures handed to the headset");
                     }
+                    rate(n);
                 }
                 Err(e) => tracing::warn!(error = %e, "vr: swapchain image not released"),
             }
         }
+    }
+}
+
+/// Logs the pictures a second handed to the headset, every 5 seconds
+/// (`n`: handed so far); with frame generation they include the generated ones.
+fn rate(n: u64) {
+    static SINCE: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    match *since {
+        Some((at, from)) => {
+            let secs = now.duration_since(at).as_secs_f64();
+            if secs >= 5.0 {
+                let fps = (n - from) as f64 / secs;
+                let generated = crate::dlssfg::running().map_or("none", |g| g.name());
+                tracing::info!("vr: {fps:.1} pictures a second to the headset (frame generation: {generated})");
+                *since = Some((now, n));
+            }
+        }
+        None => *since = Some((now, n)),
     }
 }
 

@@ -145,6 +145,11 @@ static VERSION: OnceLock<String> = OnceLock::new();
 /// 2 to 4; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
+    // VR (our fork): XeSS's swap chain would show its generated frames where
+    // the headset copy cannot reach them; FSR generates instead (`crate::dlssfg`).
+    if crate::vr::enabled() {
+        return 0;
+    }
     *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
         Ok(v) if !v.trim().is_empty() => v
             .trim()
