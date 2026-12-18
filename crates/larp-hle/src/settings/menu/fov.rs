@@ -278,15 +278,15 @@ mod tests {
         }
         assert_eq!(s.file.text(), text);
         assert!(drag(&mut s, 80.0, false));
-        assert_eq!(first_person_fov(), Some(120.0));
+        assert_eq!(first_person_fov(), Some(150.0));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            text.replace("91", "120")
+            text.replace("91", "150")
         );
 
         act_on(&mut s, CONFIRM);
         act_on(&mut s, RIGHT);
-        assert_eq!(first_person_fov(), Some(120.0));
+        assert_eq!(first_person_fov(), Some(150.0));
         act_on(&mut s, DOWN);
         act_on(&mut s, CONFIRM);
         assert_eq!(first_person_fov(), None);

@@ -1359,13 +1359,13 @@ mod tests {
         assert_eq!(def.when, When::Now);
         assert_eq!(parse(def, "default"), Some(None));
         assert!(file::default_text().contains("first_person_fov = default\n"));
-        assert_eq!(file::values(def), "default, 70 to 120");
-        for (i, value) in (70..=120).enumerate() {
+        assert_eq!(file::values(def), "default, 70 to 150");
+        for (i, value) in (70..=150).enumerate() {
             assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
             assert_eq!(def.choices[i].value, f64::from(value));
         }
         assert_eq!(parse(def, "90.0"), parse(def, "90"));
-        for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
+        for invalid in ["", "0", "69", "151", "90.5", "NaN", "inf"] {
             assert_eq!(parse(def, invalid), None);
         }
     }
