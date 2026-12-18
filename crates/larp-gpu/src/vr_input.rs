@@ -153,28 +153,25 @@ fn wrap(a: f32) -> f32 {
 /// the left, pitch up is up), once for each run. `None` when arm aiming is
 /// off, the controller is not tracked, or (`LARP_VR_HAND_AIM=lt`) the left
 /// trigger is not held; after a gap of 300 ms the first turn is nothing.
-pub fn hand_turn() -> Option<[f32; 2]> {
+pub fn hand_turn(forward: f32) -> Option<[f32; 2]> {
     if hand_aim() == HandAim::Off {
         return None;
     }
-    let hand = (*HAND.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250);
-    let mut last = HAND_LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(hand) = hand else {
-        *last = None;
-        return None;
-    };
-    let turn = match *last {
-        Some(was) if was.at.elapsed().as_millis() < 300 => hand_step(was, hand),
-        _ => [0.0, 0.0],
-    };
-    *last = Some(Hand { at: Instant::now(), ..hand });
+    let hand = (*HAND.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250)?;
+    // Lead's change: the aim goes to where the arm points, not by the arm's turns alone.
+    // What the look has been given so far is brought to the arm's own heading (from
+    // `forward`, the room heading that looks along the body) and pitch, a quarter of a
+    // radian a run at most: a turn missed (the wheel open, tracking lost) is made up.
     let mut given = HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let want = [wrap(hand.yaw - forward), hand.pitch.clamp(-1.3, 1.3)];
+    let turn = [wrap(want[0] - given[0]).clamp(-0.25, 0.25), (want[1] - given[1]).clamp(-0.25, 0.25)];
     *given = [wrap(given[0] + turn[0]), given[1] + turn[1]];
     Some(turn)
 }
 
 /// One run's turn from `was` to `now`: a quarter of a radian at most (a
 /// faster jump is the tracking, not the arm).
+#[allow(dead_code)]
 fn hand_step(was: Hand, now: Hand) -> [f32; 2] {
     [wrap(now.yaw - was.yaw).clamp(-0.25, 0.25), (now.pitch - was.pitch).clamp(-0.25, 0.25)]
 }

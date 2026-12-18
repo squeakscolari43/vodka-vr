@@ -1120,6 +1120,8 @@ struct Look {
     ticks: VecDeque<(f32, f32)>,
     /// Free look: the head's heading that looks along the title's aim.
     forward: f32,
+    /// Free look: the aim's pitch in the camera last published, before the head's turn.
+    aim_pitch: f32,
     /// Free look: the head's pitch at each tick of `ticks`.
     pitches: VecDeque<f32>,
     cam: Option<Cam>,
@@ -1147,6 +1149,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     last: None,
     ticks: VecDeque::new(),
     forward: 0.0,
+    aim_pitch: 0.0,
     pitches: VecDeque::new(),
     cam: None,
     pending: Vec::new(),
@@ -1216,7 +1219,8 @@ pub fn hand_turn() -> Option<[f32; 2]> {
         crate::vr_input::hand_idle();
         return None;
     }
-    crate::vr_input::hand_turn()
+    let forward = LOOK.lock().unwrap_or_else(|e| e.into_inner()).forward;
+    crate::vr_input::hand_turn(forward)
 }
 
 /// The title holds the camera at this run of its look: the arm's next turn starts afresh.
@@ -1424,7 +1428,7 @@ pub(crate) fn discard(list: usize) {
 /// after F11, a cutscene) is the one that looks along the aim. `None`
 /// when free look is off or there is no head. Called by `apps/larp` on
 /// the title's camera thread, once for each camera published.
-pub fn head_view() -> Option<[f32; 2]> {
+pub fn head_view(aim_pitch: f32) -> Option<[f32; 2]> {
     if !enabled() || aim_mode() {
         return None;
     }
@@ -1452,7 +1456,9 @@ pub fn head_view() -> Option<[f32; 2]> {
     look.pitches.push_back(head.pitch);
     // Arm aiming turns the aim, and the camera with it: that turn is taken off, so the view stays the head's.
     let arm = crate::vr_input::hand_given();
-    Some([wrap(head.yaw - look.forward - arm[0]), head.pitch - arm[1]])
+    // Up and down the view is the head's own, whatever the aim's pitch (the stick's, the arm's).
+    look.aim_pitch = aim_pitch;
+    Some([wrap(head.yaw - look.forward - arm[0]), head.pitch - aim_pitch])
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,7 +1995,7 @@ pub(crate) fn hud_shift() -> Option<[f32; 2]> {
     let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400)?;
     let arm = crate::vr_input::hand_given();
     let heading = wrap(cam.head_yaw? - look.forward - arm[0]);
-    let pitch = cam.head_pitch? - arm[1];
+    let pitch = cam.head_pitch? - look.aim_pitch;
     if heading.abs() > 1.4 || pitch.abs() > 1.4 {
         // Looking away from the aim altogether: the HUD is out of the picture.
         return Some([4.0, 0.0]);

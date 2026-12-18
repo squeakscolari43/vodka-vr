@@ -209,7 +209,7 @@ unsafe fn vr_free_look(base: usize, frame: usize) {
         }
         return;
     }
-    let Some([heading, pitch]) = larp_hle::vr::head_view() else {
+    let Some([heading, pitch]) = larp_hle::vr::head_view(a[2].clamp(-1.0, 1.0).asin()) else {
         return;
     };
     static SAID: AtomicUsize = AtomicUsize::new(0);
