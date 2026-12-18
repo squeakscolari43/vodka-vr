@@ -1,0 +1,618 @@
+//! VR stage 1, "cinema" (our fork, not upstream VODKA): the finished
+//! picture, HUD and menus included, shown on a big flat screen in a headset
+//! through OpenXR (Virtual Desktop's VDXR, SteamVR, Meta's runtime...).
+//!
+//! Off unless `LARP_VR=1`. The window and its swap chain carry on as
+//! always; each present also copies its back buffer into an OpenXR
+//! swapchain that a quad layer shows in front of the player. A thread of
+//! ours runs the OpenXR frame loop at the headset's own rate and keeps
+//! showing the last picture the title made, so the screen stays steady when
+//! the title makes fewer frames than the headset shows.
+//!
+//! Options (environment):
+//! - `LARP_VR=1` turns it on.
+//! - `LARP_VR_DISTANCE` metres from the head to the screen (default 3.0).
+//! - `LARP_VR_WIDTH` the screen's width in metres (default 4.0); the height
+//!   follows the picture's shape.
+//! - `LARP_VR_HEIGHT` metres the screen's centre sits above (+) or below (-)
+//!   the eyes (default 0.0).
+//!
+//! The picture reaches the headset only on the presentation paths that come
+//! through [`crate::host::Host::present`]'s own copy: with DLSS or XeSS frame
+//! generation on, the generator presents and the headset shows nothing (a
+//! warning says so once). Turn frame generation off for the headset.
+//!
+//! Needs `openxr_loader.dll` (Khronos' OpenXR loader) beside `vodka.exe`.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use openxr as xr;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
+
+fn env_on(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default)
+}
+
+/// Whether the headset screen is asked for (`LARP_VR=1`).
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_on("LARP_VR"))
+}
+
+/// Said once when frame generation presents and the headset gets nothing.
+pub(crate) fn note_frame_generation() {
+    if !enabled() {
+        return;
+    }
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !ONCE.swap(true, Ordering::Relaxed) {
+        tracing::warn!("vr: frame generation presents on its own, the headset screen gets no pictures; turn frame generation off for VR");
+    }
+}
+
+const SHADER: &str = r#"
+Texture2D<float4> picture : register(t0);
+cbuffer Params : register(b0) {
+    float paper_white_nits;
+    uint mode;
+};
+float4 corner(uint i : SV_VertexID) : SV_Position {
+    float2 uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    return float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+float3 pq_to_nits(float3 e) {
+    float3 p = pow(saturate(e), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = 18.8515625 - 18.6875 * p;
+    return 10000.0 * pow(num / den, 1.0 / 0.1593017578125);
+}
+float4 texel(float4 at : SV_Position) : SV_Target {
+    float4 col = picture.Load(int3(int2(at.xy), 0));
+    float3 lin;
+    if (mode == 1u) {
+        // HDR10: PQ, BT.2020 primaries; paper white maps to 1.0.
+        float3 l2020 = pq_to_nits(col.rgb) / paper_white_nits;
+        lin = float3(
+             1.6604910 * l2020.r - 0.5876411 * l2020.g - 0.0728499 * l2020.b,
+            -0.1245505 * l2020.r + 1.1328999 * l2020.g - 0.0083494 * l2020.b,
+            -0.0181508 * l2020.r - 0.1005789 * l2020.g + 1.1187297 * l2020.b);
+    } else if (mode == 2u) {
+        // scRGB: linear BT.709, 1.0 = 80 nits.
+        lin = col.rgb * (80.0 / paper_white_nits);
+    } else {
+        // SDR: sRGB-encoded.
+        lin = srgb_to_linear(col.rgb);
+    }
+    // The target is an sRGB format: the output merger encodes.
+    return float4(saturate(lin), 1.0);
+}
+"#;
+
+/// The headset's screen: its OpenXR swapchain and what the present path
+/// draws into it.
+struct Screen {
+    swapchain: xr::Swapchain<xr::D3D12>,
+    images: Vec<ID3D12Resource>,
+    width: u32,
+    height: u32,
+    /// The back buffer's format (`mirror` has it).
+    source: DXGI_FORMAT,
+    /// A copy of the back buffer that shaders can read.
+    mirror: ID3D12Resource,
+    /// Render target views of `images`, one each.
+    rtvs: ID3D12DescriptorHeap,
+    rtv_step: u32,
+    /// One shader-visible view of `mirror`.
+    srv: ID3D12DescriptorHeap,
+    pipeline: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the swapchain is used under the mutex only.
+unsafe impl Send for Screen {}
+
+struct Vr {
+    session: xr::Session<xr::D3D12>,
+    /// The swapchain's format (an sRGB one).
+    format: DXGI_FORMAT,
+    root: ID3D12RootSignature,
+    screen: Mutex<Option<Screen>>,
+    /// An image of the current screen has been released: the loop may show it.
+    shown: AtomicBool,
+    /// The session runs (between READY and STOPPING).
+    running: AtomicBool,
+    /// The loop has ended (instance lost, session exited): no more mirroring.
+    ended: AtomicBool,
+    /// Pictures handed over, for the log.
+    pictures: AtomicU64,
+}
+
+// SAFETY: as above; the session is thread-safe by the openxr crate's design.
+unsafe impl Send for Vr {}
+// SAFETY: as above.
+unsafe impl Sync for Vr {}
+
+enum State {
+    Untried,
+    Failed(std::time::Instant),
+    Ready(Arc<Vr>),
+}
+
+static STATE: Mutex<State> = Mutex::new(State::Untried);
+
+/// The headset session, made on first use (and tried again every 10 s if
+/// the headset was not there).
+fn vr(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Option<Arc<Vr>> {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match &*state {
+        State::Ready(vr) if !vr.ended.load(Ordering::Acquire) => return Some(vr.clone()),
+        State::Ready(_) => {
+            *state = State::Failed(std::time::Instant::now());
+            return None;
+        }
+        State::Failed(at) if at.elapsed() < std::time::Duration::from_secs(10) => return None,
+        _ => {}
+    }
+    match start(device, queue) {
+        Ok(vr) => {
+            *state = State::Ready(vr.clone());
+            Some(vr)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "vr: no headset session (tried again in 10 s)");
+            *state = State::Failed(std::time::Instant::now());
+            None
+        }
+    }
+}
+
+fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> anyhow::Result<Arc<Vr>> {
+    // SAFETY: the Khronos loader, from beside vodka.exe or the search path.
+    let entry = unsafe { xr::Entry::load(&()) }
+        .map_err(|e| anyhow::anyhow!("openxr_loader.dll not loaded: {e}"))?;
+    let available = entry.enumerate_extensions()?;
+    if !available.khr_d3d12_enable {
+        anyhow::bail!("the OpenXR runtime has no D3D12 support (XR_KHR_D3D12_enable)");
+    }
+    let mut wanted = xr::ExtensionSet::default();
+    wanted.khr_d3d12_enable = true;
+    let instance = entry.create_instance(
+        &xr::ApplicationInfo {
+            application_name: "VODKA VR",
+            application_version: 1,
+            engine_name: "VODKA",
+            engine_version: 1,
+            api_version: xr::Version::new(1, 0, 0),
+        },
+        &wanted,
+        &[],
+        &(),
+    )?;
+    let props = instance.properties()?;
+    tracing::info!(runtime = %props.runtime_name, version = %props.runtime_version, "vr: OpenXR runtime");
+    let system = instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)?;
+    // Required before the session; also says which card the runtime wants.
+    let wants = instance.graphics_requirements::<xr::D3D12>(system)?;
+    // SAFETY: a live device.
+    let ours = unsafe { device.GetAdapterLuid() };
+    if (wants.adapter_luid.LowPart, wants.adapter_luid.HighPart) != (ours.LowPart, ours.HighPart) {
+        tracing::warn!("vr: the runtime asks for another graphics card than the one VODKA draws on");
+    }
+    // SAFETY: the layer's device and graphics queue outlive the process's use of the session.
+    let (session, waiter, stream) = unsafe {
+        instance.create_session::<xr::D3D12>(
+            system,
+            &xr::d3d::SessionCreateInfoD3D12 { device: device.as_raw() as _, queue: queue.as_raw() as _ },
+        )?
+    };
+    let formats = session.enumerate_swapchain_formats()?;
+    let format = [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB]
+        .into_iter()
+        .find(|f| formats.contains(&(f.0 as u32)))
+        .ok_or_else(|| anyhow::anyhow!("the runtime offers no 8-bit sRGB swapchain format ({formats:?})"))?;
+    let space = session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
+    let root = root_signature(device)?;
+    let vr = Arc::new(Vr {
+        session,
+        format,
+        root,
+        screen: Mutex::new(None),
+        shown: AtomicBool::new(false),
+        running: AtomicBool::new(false),
+        ended: AtomicBool::new(false),
+        pictures: AtomicU64::new(0),
+    });
+    let looped = vr.clone();
+    std::thread::Builder::new().name("vr frames".into()).spawn(move || {
+        if let Err(e) = frames(&looped, instance, waiter, stream, space) {
+            tracing::warn!(error = %e, "vr: the headset's frame loop ended");
+        }
+        looped.ended.store(true, Ordering::Release);
+        looped.running.store(false, Ordering::Release);
+    })?;
+    tracing::info!(format = format.0, "vr: headset session made; the screen shows once the runtime starts it");
+    Ok(vr)
+}
+
+/// The headset's frame loop: events, then a frame at the headset's rate
+/// with the screen in it.
+fn frames(
+    vr: &Vr,
+    instance: xr::Instance,
+    mut waiter: xr::FrameWaiter,
+    mut stream: xr::FrameStream<xr::D3D12>,
+    space: xr::Space,
+) -> anyhow::Result<()> {
+    let distance = env_f32("LARP_VR_DISTANCE", 3.0).max(0.3);
+    let width_m = env_f32("LARP_VR_WIDTH", 4.0).max(0.1);
+    let lift = env_f32("LARP_VR_HEIGHT", 0.0);
+    let mut events = xr::EventDataBuffer::new();
+    loop {
+        while let Some(event) = instance.poll_event(&mut events)? {
+            match event {
+                xr::Event::SessionStateChanged(e) => {
+                    let state = e.state();
+                    tracing::info!(state = ?state, "vr: session state");
+                    match state {
+                        xr::SessionState::READY => {
+                            vr.session.begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
+                            vr.running.store(true, Ordering::Release);
+                        }
+                        xr::SessionState::STOPPING => {
+                            vr.running.store(false, Ordering::Release);
+                            vr.session.end()?;
+                        }
+                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => return Ok(()),
+                        _ => {}
+                    }
+                }
+                xr::Event::InstanceLossPending(_) => return Ok(()),
+                _ => {}
+            }
+        }
+        if !vr.running.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+        let frame = waiter.wait()?;
+        stream.begin()?;
+        let screen = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
+        match screen.as_ref() {
+            Some(s) if frame.should_render && vr.shown.load(Ordering::Acquire) => {
+                let height_m = width_m * s.height as f32 / s.width as f32;
+                let quad = xr::CompositionLayerQuad::new()
+                    .space(&space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(
+                        xr::SwapchainSubImage::new().swapchain(&s.swapchain).image_rect(xr::Rect2Di {
+                            offset: xr::Offset2Di { x: 0, y: 0 },
+                            extent: xr::Extent2Di { width: s.width as i32, height: s.height as i32 },
+                        }),
+                    )
+                    .pose(xr::Posef {
+                        orientation: xr::Quaternionf::IDENTITY,
+                        position: xr::Vector3f { x: 0.0, y: lift, z: -distance },
+                    })
+                    .size(xr::Extent2Df { width: width_m, height: height_m });
+                stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&quad])?;
+            }
+            _ => stream.end(frame.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[])?,
+        }
+        drop(screen);
+    }
+}
+
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    };
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    // SAFETY: the description points at live data; the blob is read before it is dropped.
+    unsafe {
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
+fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::s;
+    let vs = crate::host::compile(SHADER, s!("corner"), s!("vs_5_1"))?;
+    let ps = crate::host::compile(SHADER, s!("texel"), s!("ps_5_1"))?;
+    let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+    let mut blending = D3D12_BLEND_DESC::default();
+    blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+    targets[0] = format;
+    // SAFETY: the description points at live data through the call.
+    unsafe {
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            VS: code(&vs[..]),
+            PS: code(&ps[..]),
+            BlendState: blending,
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: targets,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        device.CreateGraphicsPipelineState(&desc)
+    }
+}
+
+fn make_screen(vr: &Vr, device: &ID3D12Device, width: u32, height: u32, source: DXGI_FORMAT) -> anyhow::Result<Screen> {
+    let swapchain = vr.session.create_swapchain(&xr::SwapchainCreateInfo {
+        create_flags: xr::SwapchainCreateFlags::EMPTY,
+        usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+        format: vr.format.0 as u32,
+        sample_count: 1,
+        width,
+        height,
+        face_count: 1,
+        array_size: 1,
+        mip_count: 1,
+    })?;
+    let images: Vec<ID3D12Resource> = swapchain
+        .enumerate_images()?
+        .into_iter()
+        // SAFETY: the runtime's live textures; cloned (AddRef) to hold them.
+        .filter_map(|raw| {
+            let raw = raw as *mut std::ffi::c_void;
+            unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()
+        })
+        .collect();
+    if images.is_empty() {
+        anyhow::bail!("the swapchain has no images");
+    }
+    // SAFETY: plain object creation; views of live resources.
+    unsafe {
+        let mut mirror: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: source,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut mirror,
+        )?;
+        let mirror = mirror.ok_or_else(|| anyhow::anyhow!("no mirror texture"))?;
+        let rtvs: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: images.len() as u32,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })?;
+        let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        let start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
+        for (i, image) in images.iter().enumerate() {
+            let desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: vr.format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 } },
+            };
+            device.CreateRenderTargetView(
+                image,
+                Some(&desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * rtv_step as usize },
+            );
+        }
+        let srv: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        device.CreateShaderResourceView(
+            &mirror,
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: source,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            }),
+            srv.GetCPUDescriptorHandleForHeapStart(),
+        );
+        let pipeline = pipeline(device, &vr.root, vr.format)?;
+        tracing::info!(width, height, source = source.0, images = images.len(), "vr: headset screen made");
+        Ok(Screen { swapchain, images, width, height, source, mirror, rtvs, rtv_step, srv, pipeline })
+    }
+}
+
+fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) {
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed pointer for the call; not released (ManuallyDrop).
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: from,
+                StateAfter: to,
+            }),
+        },
+    };
+    // SAFETY: an open list and a live resource.
+    unsafe { list.ResourceBarrier(&[b]) };
+}
+
+/// An image of the headset's swapchain taken for this present: released
+/// once the list that draws into it has been sent ([`Taken::release`]).
+pub(crate) struct Taken {
+    vr: Arc<Vr>,
+}
+
+impl Taken {
+    /// The list that draws the picture into the image has gone to the
+    /// graphics queue (the one the session was made with): hand the image
+    /// to the runtime.
+    pub(crate) fn release(self) {
+        let mut screen = self.vr.screen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = screen.as_mut() {
+            match s.swapchain.release_image() {
+                Ok(()) => {
+                    self.vr.shown.store(true, Ordering::Release);
+                    let n = self.vr.pictures.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n % 3000 == 0 {
+                        tracing::info!(pictures = n, "vr: pictures handed to the headset");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "vr: swapchain image not released"),
+            }
+        }
+    }
+}
+
+/// Records into `list` (open, of the layer's own, sent to the graphics
+/// queue next) the copy of `back` (`size`, `format`, in COPY_SOURCE) to the
+/// headset's screen. `None` when there is no headset screen this frame.
+/// The caller sends the list, then calls [`Taken::release`].
+pub(crate) fn record(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Option<Taken> {
+    if !enabled() {
+        return None;
+    }
+    let vr = vr(device, queue)?;
+    if !vr.running.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut guard = vr.screen.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|s| (s.width, s.height, s.source) != (size[0], size[1], format)) {
+        // Another size or format: a new swapchain. The loop shows nothing until it has a picture.
+        vr.shown.store(false, Ordering::Release);
+        *guard = None;
+    }
+    if guard.is_none() {
+        match make_screen(&vr, device, size[0], size[1], format) {
+            Ok(s) => *guard = Some(s),
+            Err(e) => {
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "vr: headset screen not made (said once)");
+                }
+                return None;
+            }
+        }
+    }
+    let s = guard.as_mut()?;
+    let index = match s.swapchain.acquire_image() {
+        Ok(i) => i as usize,
+        Err(e) => {
+            tracing::debug!(error = %e, "vr: no swapchain image");
+            return None;
+        }
+    };
+    if let Err(e) = s.swapchain.wait_image(xr::Duration::from_nanos(100_000_000)) {
+        // An acquired image must still be released; this one shows what it held.
+        tracing::debug!(error = %e, "vr: swapchain image not ready in time");
+        let _ = s.swapchain.release_image();
+        return None;
+    }
+    if index >= s.images.len() {
+        let _ = s.swapchain.release_image();
+        return None;
+    }
+    let mode: u32 = if crate::hdr::hdr_active() {
+        if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 2 } else { 1 }
+    } else {
+        0
+    };
+    let constants = [crate::hdr::paper_white().max(1.0).to_bits(), mode];
+    // SAFETY: an open list; our heaps, pipeline and live resources.
+    unsafe {
+        list.CopyResource(&s.mirror, back);
+        barrier(list, &s.mirror, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        let target = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: s.rtvs.GetCPUDescriptorHandleForHeapStart().ptr + index * s.rtv_step as usize,
+        };
+        // Swapchain colour images are in RENDER_TARGET when acquired and must be when released.
+        list.SetDescriptorHeaps(&[Some(s.srv.clone())]);
+        list.SetGraphicsRootSignature(&vr.root);
+        list.SetPipelineState(&s.pipeline);
+        list.SetGraphicsRootDescriptorTable(0, s.srv.GetGPUDescriptorHandleForHeapStart());
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: s.width as f32,
+            Height: s.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: s.width as i32, bottom: s.height as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+        barrier(list, &s.mirror, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    drop(guard);
+    Some(Taken { vr })
+}

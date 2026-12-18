@@ -16208,6 +16208,7 @@ impl Host {
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            crate::vr::note_frame_generation();
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -16329,6 +16330,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            // VR stage 1 (our fork): the finished picture, planes and panel included, also goes
+            // to the headset's screen (`crate::vr`, `LARP_VR=1`).
+            let vr_taken = if crate::vr::enabled() {
+                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
+                crate::vr::record(&self.device, &self.queues[crate::queues::GRAPHICS], list, &back, size, format)
+            } else {
+                None
+            };
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
@@ -16347,6 +16358,10 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
+            // The list is on the graphics queue: the headset's image can go to its runtime.
+            if let Some(taken) = vr_taken {
+                taken.release();
+            }
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
