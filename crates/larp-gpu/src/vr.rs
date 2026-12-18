@@ -1504,8 +1504,25 @@ float4 eye(float4 at : SV_Position) : SV_Target {
             best = n;
         }
     }
-    // A hole (behind a near thing) takes the background.
-    float n = best >= 0.0 ? best : farthest;
+    if (best < 0.0) {
+        // A hole (uncovered beside a near thing) takes the background beside it, from the
+        // background's own side: the background point that lands nearest. (Reading back by
+        // the background's shift landed on the near thing again, which then showed twice.)
+        float limit = farthest * 1.25 + 0.02;
+        float least = 1e9;
+        float from = uv.x - shift_of(farthest);
+        [loop] for (int k = 0; k <= N; k++) {
+            float uk = uv.x - max_shift + stepu * k;
+            float nk = nearness_at(uk, uv.y);
+            float off = abs(uk + shift_of(nk) - uv.x);
+            if (nk <= limit && off < least) {
+                least = off;
+                from = uk;
+            }
+        }
+        return scene.SampleLevel(smooth, float2(from, uv.y), 0);
+    }
+    float n = best;
     float u = uv.x - shift_of(n);
     // Settle on the surface: the source point's own nearness, twice.
     [unroll] for (int j = 0; j < 2; j++) {
@@ -1916,11 +1933,14 @@ pub(crate) fn record_eyes(
         }
     }
     static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Ordering::Relaxed) || (depth.is_some() != HAD_DEPTH.swap(depth.is_some(), Ordering::Relaxed)) {
+    // Said again when the zero-parallax distance changes (head-look placing the picture, or not).
+    static SAID_CONVERGENCE: AtomicU32 = AtomicU32::new(u32::MAX);
+    let changed = depth.is_some() && SAID_CONVERGENCE.swap(inv_convergence.to_bits(), Ordering::Relaxed) != inv_convergence.to_bits();
+    if !SAID.swap(true, Ordering::Relaxed) || (depth.is_some() != HAD_DEPTH.swap(depth.is_some(), Ordering::Relaxed)) || changed {
         match (&depth, terms) {
             (Some((i, _)), Some((sx, a, b, _))) => tracing::info!(
                 ipd = ipd_metres(Some(&vr)), near = i.near, far = i.far, fov_deg = i.fov.to_degrees(), inverted = i.depth_inverted,
-                render = ?i.render, sx, a, b, inv_convergence, max_shift, "vr: stereo eyes from depth"
+                render = ?i.render, sx, a, b, inv_convergence, max_shift, max_nearness, "vr: stereo eyes from depth"
             ),
             _ => tracing::info!(why, "vr: stereo eyes flat (no depth this frame)"),
         }
