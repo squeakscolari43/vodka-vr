@@ -54,6 +54,7 @@
 //! - `LARP_VR_STEREO_CONVERGENCE` screen mode: the game distance (metres)
 //!   that sits on the screen (default 4.0).
 //! - `LARP_VR_STEREO_MAX` the most parallax, a share of the width (default 0.04).
+//! - `LARP_VR_STEREO_NEAR` the least distance in metres anything is shown at (default 0.6).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1136,6 +1137,7 @@ cbuffer Params : register(b0) {
     float zb;
     float max_shift;
     uint has_depth;
+    float max_nearness;
 };
 float4 corner(uint i : SV_VertexID) : SV_Position {
     float2 uv = float2(float(i & 1), float(i >> 1)) * 2.0;
@@ -1146,7 +1148,8 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 float nearness_at(float u, float v) {
     int2 t = int2(clamp(float2(u, v) * depth_size, float2(0.0, 0.0), depth_size - 1.0));
     float d = depth.Load(int3(t, 0));
-    return clamp((d + za) / zb, 0.0, 1000.0);
+    // Nothing counts as nearer than the least distance (the weapon and hands in first person).
+    return clamp((d + za) / zb, 0.0, max_nearness);
 }
 // How far (texture units) a point of that nearness moves sideways for this eye.
 float shift_of(float n) {
@@ -1162,7 +1165,7 @@ float4 eye(float4 at : SV_Position) : SV_Target {
     float stepu = 2.0 * max_shift / N;
     float tolerance = 0.6 * stepu + 1.0 / out_size.x;
     float best = -1.0;
-    float farthest = 1000.0;
+    float farthest = max_nearness;
     [loop] for (int i = 0; i <= N; i++) {
         float u = uv.x - max_shift + stepu * i;
         float n = nearness_at(u, uv.y);
@@ -1251,7 +1254,7 @@ fn eye_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature>
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 10 },
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 11 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         },
@@ -1484,6 +1487,8 @@ pub(crate) fn record_eyes(
     let scale = env_f32("LARP_VR_STEREO_SCALE", 1.0).max(0.0);
     let convergence = env_f32("LARP_VR_STEREO_CONVERGENCE", 4.0).max(0.1);
     let max_shift = env_f32("LARP_VR_STEREO_MAX", 0.04).clamp(0.0, 0.2);
+    // The least distance (metres) anything is shown at: nearer things (the weapon, hands) sit there.
+    let max_nearness = 1.0 / (env_f32("LARP_VR_STEREO_NEAR", 0.6).max(0.05) * scale.max(1e-3));
     // With head-look the picture is true to scale: a quad `world_distance` away (what is that far
     // in the game sits on it), or a projection layer (parallel eyes: nothing sits on it).
     let inv_convergence = match (head_placed(), layer()) {
@@ -1524,7 +1529,7 @@ pub(crate) fn record_eyes(
                 Some((sx, za, zb, depth_size)) => (-side * half * sx * 0.5, za, zb, depth_size, 1u32),
                 None => (0.0, 0.0, 1.0, [1.0, 1.0], 0u32),
             };
-            let constants: [u32; 10] = [
+            let constants: [u32; 11] = [
                 (size[0] as f32).to_bits(),
                 (size[1] as f32).to_bits(),
                 depth_size[0].to_bits(),
@@ -1535,6 +1540,7 @@ pub(crate) fn record_eyes(
                 zb.to_bits(),
                 max_shift.to_bits(),
                 has,
+                max_nearness.to_bits(),
             ];
             barrier(list, &e.eyes[eye], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             let target = e.rtv(eye);
