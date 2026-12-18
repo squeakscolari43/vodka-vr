@@ -16,15 +16,24 @@
 //! - A, B (right hand), X, Y (left hand) as labelled
 //! - triggers LT / RT (analogue), grips LB / RB
 //! - left menu button: Menu (Start)
-//! - both grips held is a shift: then the menu button is View (Back) and the
-//!   left stick is the d-pad; LB and RB are not sent while both are held.
+//! - both grips squeezed together (within 150 ms of each other) is a shift:
+//!   then the menu button is View (Back) and the left stick is the d-pad,
+//!   and LB and RB are not sent until both grips are let go. A grip
+//!   squeezed alone is LB or RB from 150 ms on (a shorter squeeze is a
+//!   tap), and stays so whatever the other grip does: a held LB (the
+//!   weapon wheel) is never cut short by the right hand's grip.
 //!
 //! The title's rumble goes to the controllers' haptics ([`rumble`]).
 //!
-//! Not here: aiming with a controller's pose and hand tracking. Those need
-//! pose actions (`.../input/aim/pose`), an action space located each frame
-//! against the room like the head is, and a second turn input into
-//! `larp_hle::mouselook` (or the title's free-aim) beside the head's.
+//! Aiming with the arm (`LARP_VR_HAND_AIM=1`, off by default): the right
+//! controller's aim pose is located each headset frame against the room,
+//! and its turns go into the title's look ([`hand_turn`], asked by
+//! `larp_hle::mouselook` through `vr::hand_turn` at each run of the look),
+//! 1:1, with the right stick on top. `LARP_VR_HAND_AIM=lt` gives them only
+//! while the left trigger (the title's aim) is held past a fifth.
+//!
+//! Not here: hand tracking (`XR_EXT_hand_tracking`), and a gun that follows
+//! the hand's position; the title aims along the camera only.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -96,6 +105,152 @@ pub fn rumble(low: u16, high: u16) {
     }
 }
 
+/// How the arm aims: off, always, or only while the left trigger is held.
+#[derive(Clone, Copy, PartialEq)]
+enum HandAim {
+    Off,
+    Always,
+    Trigger,
+}
+
+fn hand_aim() -> HandAim {
+    static MODE: OnceLock<HandAim> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !enabled() {
+            return HandAim::Off;
+        }
+        match std::env::var("LARP_VR_HAND_AIM").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes" | "always") => HandAim::Always,
+            Some("lt" | "aim" | "trigger") => HandAim::Trigger,
+            _ => HandAim::Off,
+        }
+    })
+}
+
+/// The right hand's aim in the room: heading (left positive) and pitch (up positive).
+#[derive(Clone, Copy)]
+struct Hand {
+    yaw: f32,
+    pitch: f32,
+    at: Instant,
+}
+
+/// The hand as last located, and the hand at the last run of the title's look.
+static HAND: Mutex<Option<Hand>> = Mutex::new(None);
+static HAND_LAST: Mutex<Option<Hand>> = Mutex::new(None);
+/// The turn given to the look so far (heading, pitch; f32 bits), for a
+/// camera that is to stay with the head while the arm turns the aim.
+static HAND_GIVEN: Mutex<[f32; 2]> = Mutex::new([0.0, 0.0]);
+
+fn wrap(a: f32) -> f32 {
+    let t = std::f32::consts::TAU;
+    let a = a % t;
+    if a > t * 0.5 { a - t } else if a < -t * 0.5 { a + t } else { a }
+}
+
+/// The right hand's turn since the last run of the title's look, as
+/// (heading, pitch) in radians to add to the look's own (heading up is to
+/// the left, pitch up is up), once for each run. `None` when arm aiming is
+/// off, the controller is not tracked, or (`LARP_VR_HAND_AIM=lt`) the left
+/// trigger is not held; after a gap of 300 ms the first turn is nothing.
+pub fn hand_turn() -> Option<[f32; 2]> {
+    if hand_aim() == HandAim::Off {
+        return None;
+    }
+    let hand = (*HAND.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250);
+    let mut last = HAND_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hand) = hand else {
+        *last = None;
+        return None;
+    };
+    let turn = match *last {
+        Some(was) if was.at.elapsed().as_millis() < 300 => hand_step(was, hand),
+        _ => [0.0, 0.0],
+    };
+    *last = Some(Hand { at: Instant::now(), ..hand });
+    let mut given = HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    *given = [wrap(given[0] + turn[0]), given[1] + turn[1]];
+    Some(turn)
+}
+
+/// One run's turn from `was` to `now`: a quarter of a radian at most (a
+/// faster jump is the tracking, not the arm).
+fn hand_step(was: Hand, now: Hand) -> [f32; 2] {
+    [wrap(now.yaw - was.yaw).clamp(-0.25, 0.25), (now.pitch - was.pitch).clamp(-0.25, 0.25)]
+}
+
+/// The title holds the camera at this run of its look: nothing was given,
+/// and the next turn starts afresh.
+pub fn hand_idle() {
+    if hand_aim() != HandAim::Off {
+        *HAND_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// All the turn the arm has given the look so far (heading, pitch), for
+/// whoever draws the camera and wants it to stay with the head.
+pub fn hand_given() -> [f32; 2] {
+    *HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A grip as a button: see the module's notes on the shift.
+#[derive(Clone, Copy, Default)]
+struct Grip {
+    /// Squeezed (with hysteresis), and since when.
+    down: Option<Instant>,
+    /// It is its button (LB / RB) for this squeeze.
+    button: bool,
+    /// A short squeeze let go: its button until then.
+    tap_until: Option<Instant>,
+}
+
+/// How long a grip is squeezed alone before it is its button, and how close
+/// together two squeezes make the shift.
+const GRIP_ALONE: std::time::Duration = std::time::Duration::from_millis(150);
+const GRIP_TAP: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// The grips' buttons for this frame: (LB, RB, shift). `squeezed` is each
+/// grip's state now.
+fn grips(state: &mut [Grip; 2], shift: &mut bool, squeezed: [bool; 2], now: Instant) -> (bool, bool, bool) {
+    for hand in 0..2 {
+        match (state[hand].down, squeezed[hand]) {
+            (None, true) => state[hand].down = Some(now),
+            (Some(since), false) => {
+                // Let go before it was its button, and not as part of the shift: a tap.
+                if !state[hand].button && !*shift && now.duration_since(since) < GRIP_ALONE {
+                    state[hand].tap_until = Some(now + GRIP_TAP);
+                }
+                state[hand].down = None;
+                state[hand].button = false;
+            }
+            _ => {}
+        }
+    }
+    if *shift {
+        // Until both are let go, so letting one go first does not press the other's button.
+        if state[0].down.is_none() && state[1].down.is_none() {
+            *shift = false;
+        }
+    } else if let (Some(_), Some(_)) = (state[0].down, state[1].down)
+        && !state[0].button
+        && !state[1].button
+    {
+        // Both down before either became its button: within GRIP_ALONE of each other.
+        *shift = true;
+    }
+    let mut out = [false; 2];
+    for hand in 0..2 {
+        if !*shift && let Some(since) = state[hand].down && now.duration_since(since) >= GRIP_ALONE {
+            state[hand].button = true;
+        }
+        if state[hand].tap_until.is_some_and(|until| now >= until) {
+            state[hand].tap_until = None;
+        }
+        out[hand] = !*shift && (state[hand].button || state[hand].tap_until.is_some());
+    }
+    (out[0], out[1], *shift)
+}
+
 /// The action set over one session.
 pub(crate) struct Input {
     set: xr::ActionSet,
@@ -109,10 +264,17 @@ pub(crate) struct Input {
     y: xr::Action<bool>,
     menu: xr::Action<bool>,
     haptics: [xr::Action<xr::Haptic>; 2],
+    /// The right hand's aim pose and its space (arm aiming only).
+    aim: Option<(xr::Action<xr::Posef>, xr::Space)>,
+    aim_tracked: bool,
     hands: [xr::Path; 2],
     focused: bool,
     /// Grips held, with hysteresis.
     gripped: [bool; 2],
+    grip_buttons: [Grip; 2],
+    shift: bool,
+    /// Since when LB / RB is sent, for the log.
+    shoulder_since: [Option<Instant>; 2],
     last: Option<Pad>,
     active: bool,
     said: u32,
@@ -171,9 +333,13 @@ impl Input {
             set.create_action::<xr::Haptic>("right_rumble", "Right rumble", &[])?,
         ];
         let path = |s: &str| instance.string_to_path(s);
-        instance.suggest_interaction_profile_bindings(
-            path("/interaction_profiles/oculus/touch_controller")?,
-            &[
+        let aim = if hand_aim() != HandAim::Off { Some(set.create_action::<xr::Posef>("right_aim", "Right hand aim", &[])?) } else { None };
+        let mut bindings = Vec::new();
+        if let Some(aim) = &aim {
+            bindings.push(xr::Binding::new(aim, path("/user/hand/right/input/aim/pose")?));
+        }
+        bindings.extend(
+            [
                 xr::Binding::new(&sticks[0], path("/user/hand/left/input/thumbstick")?),
                 xr::Binding::new(&sticks[1], path("/user/hand/right/input/thumbstick")?),
                 xr::Binding::new(&stick_clicks[0], path("/user/hand/left/input/thumbstick/click")?),
@@ -190,8 +356,18 @@ impl Input {
                 xr::Binding::new(&haptics[0], path("/user/hand/left/output/haptic")?),
                 xr::Binding::new(&haptics[1], path("/user/hand/right/output/haptic")?),
             ],
-        )?;
+        );
+        instance.suggest_interaction_profile_bindings(path("/interaction_profiles/oculus/touch_controller")?, &bindings)?;
+        drop(bindings);
         session.attach_action_sets(&[&set])?;
+        let aim = match aim {
+            Some(action) => {
+                let space = action.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)?;
+                tracing::info!("vr input: arm aiming on (LARP_VR_HAND_AIM): the right controller's turns go into the look");
+                Some((action, space))
+            }
+            None => None,
+        };
         Ok(Input {
             set,
             sticks,
@@ -204,9 +380,14 @@ impl Input {
             y,
             menu,
             haptics,
+            aim,
+            aim_tracked: false,
             hands: [path("/user/hand/left")?, path("/user/hand/right")?],
             focused: false,
             gripped: [false; 2],
+            grip_buttons: [Grip::default(); 2],
+            shift: false,
+            shoulder_since: [None; 2],
             last: None,
             active: false,
             said: 0,
@@ -230,16 +411,20 @@ impl Input {
                 self.last = None;
                 self.active = false;
                 self.buzzing = false;
+                self.grip_buttons = [Grip::default(); 2];
+                self.shift = false;
+                *HAND.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
     }
 
     /// Once a headset frame: reads the controllers, publishes the pad, sends the rumble.
-    pub(crate) fn sync<G: xr::Graphics>(&mut self, instance: &xr::Instance, session: &xr::Session<G>) {
+    /// `room` and `time`: the space and the moment the head is located in and at.
+    pub(crate) fn sync<G: xr::Graphics>(&mut self, instance: &xr::Instance, session: &xr::Session<G>, room: &xr::Space, time: xr::Time) {
         if !self.focused {
             return;
         }
-        if let Err(e) = self.read(instance, session) {
+        if let Err(e) = self.read(instance, session, room, time) {
             if !self.failed {
                 self.failed = true;
                 tracing::warn!(error = %e, "vr input: controllers not read (said once)");
@@ -249,7 +434,7 @@ impl Input {
         }
     }
 
-    fn read<G: xr::Graphics>(&mut self, instance: &xr::Instance, session: &xr::Session<G>) -> xr::Result<()> {
+    fn read<G: xr::Graphics>(&mut self, instance: &xr::Instance, session: &xr::Session<G>, room: &xr::Space, time: xr::Time) -> xr::Result<()> {
         session.sync_actions(&[xr::ActiveActionSet::new(&self.set)])?;
         let none = xr::Path::NULL;
         let stick = |a: &xr::Action<xr::Vector2f>| -> xr::Result<(bool, [f32; 2])> {
@@ -274,6 +459,7 @@ impl Input {
         self.profile(instance, session);
         if !active {
             *PAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *HAND.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.last = None;
             return Ok(());
         }
@@ -282,7 +468,17 @@ impl Input {
             // Held past 0.6, let go under 0.4.
             self.gripped[hand] = v > if self.gripped[hand] { 0.4 } else { 0.6 };
         }
-        let shift = self.gripped[0] && self.gripped[1];
+        let (lb, rb, shift) = grips(&mut self.grip_buttons, &mut self.shift, self.gripped, Instant::now());
+        for (hand, (held, name)) in [(lb, "LB"), (rb, "RB")].into_iter().enumerate() {
+            match (self.shoulder_since[hand], held) {
+                (None, true) => self.shoulder_since[hand] = Some(Instant::now()),
+                (Some(since), false) => {
+                    self.shoulder_since[hand] = None;
+                    tracing::info!("vr input: {name} held {:.2} s", since.elapsed().as_secs_f32());
+                }
+                _ => {}
+            }
+        }
         let mut buttons = 0;
         let mut put = |held: bool, bit: u32| {
             if held {
@@ -308,8 +504,8 @@ impl Input {
             }
             left = [0.0, 0.0];
         } else {
-            put(self.gripped[0], LEFT_SHOULDER);
-            put(self.gripped[1], RIGHT_SHOULDER);
+            put(lb, LEFT_SHOULDER);
+            put(rb, RIGHT_SHOULDER);
         }
         let pad = Pad {
             buttons,
@@ -321,9 +517,34 @@ impl Input {
             right_y: right[1],
         };
         *PAD.lock().unwrap_or_else(|e| e.into_inner()) = Some((pad, Instant::now()));
+        self.locate(room, time, pad.left_trigger);
         self.say(pad);
         self.buzz(session);
         Ok(())
+    }
+
+    /// Arm aiming: where the right hand points, for [`hand_turn`].
+    fn locate(&mut self, room: &xr::Space, time: xr::Time, left_trigger: f32) {
+        let Some((_, space)) = &self.aim else { return };
+        let wanted = hand_aim() == HandAim::Always || left_trigger > 0.2;
+        let hand = if wanted {
+            space.locate(room, time).ok().filter(|at| {
+                at.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::ORIENTATION_TRACKED)
+            })
+        } else {
+            None
+        }
+        .and_then(|at| {
+            // Forward is the pose's -Z, as the head's is.
+            let q = at.pose.orientation;
+            let f = [-2.0 * (q.x * q.z + q.w * q.y), -2.0 * (q.y * q.z - q.w * q.x), -(1.0 - 2.0 * (q.x * q.x + q.y * q.y))];
+            f.iter().all(|v| v.is_finite()).then(|| Hand { yaw: (-f[0]).atan2(-f[2]), pitch: f[1].clamp(-1.0, 1.0).asin(), at: Instant::now() })
+        });
+        if hand.is_some() != self.aim_tracked {
+            self.aim_tracked = hand.is_some();
+            tracing::info!(aiming = self.aim_tracked, "vr input: arm aim {}", if self.aim_tracked { "followed" } else { "not followed (not tracked, or the left trigger is up)" });
+        }
+        *HAND.lock().unwrap_or_else(|e| e.into_inner()) = hand;
     }
 
     /// Logs the pad when it changes: the first 40 changes (four a second at
@@ -449,6 +670,54 @@ mod tests {
         let half = dead([0.0, -0.56]);
         assert!((half[1] + 0.5).abs() < 1e-3);
         assert_eq!(dead([f32::NAN, 0.0]), [0.0, 0.0]);
+    }
+
+    fn run(steps: &[(u64, [bool; 2])]) -> Vec<(bool, bool, bool)> {
+        let start = Instant::now();
+        let (mut state, mut shift) = ([Grip::default(); 2], false);
+        steps.iter().map(|(ms, squeezed)| grips(&mut state, &mut shift, *squeezed, start + std::time::Duration::from_millis(*ms))).collect()
+    }
+
+    #[test]
+    fn a_grip_alone_is_its_button_and_the_other_grip_does_not_cut_it() {
+        let out = run(&[(0, [true, false]), (100, [true, false]), (160, [true, false]), (500, [true, true]), (900, [true, true]), (1000, [false, true]), (1010, [false, false])]);
+        assert_eq!(out[0], (false, false, false));
+        assert_eq!(out[1], (false, false, false));
+        assert_eq!(out[2], (true, false, false));
+        // The right grip comes later: LB stays, RB joins once it has been down 150 ms.
+        assert_eq!(out[3], (true, false, false));
+        assert_eq!(out[4], (true, true, false));
+        assert_eq!(out[5], (false, true, false));
+        assert_eq!(out[6], (false, false, false));
+    }
+
+    #[test]
+    fn both_grips_together_shift_and_send_no_shoulder_until_both_are_up() {
+        let out = run(&[(0, [true, false]), (60, [true, true]), (400, [true, true]), (500, [true, false]), (900, [true, false]), (1000, [false, false]), (1100, [true, false]), (1300, [true, false])]);
+        assert_eq!(out[1], (false, false, true));
+        assert_eq!(out[2], (false, false, true));
+        assert_eq!(out[3], (false, false, true));
+        assert_eq!(out[4], (false, false, true));
+        assert_eq!(out[5], (false, false, false));
+        assert_eq!(out[7], (true, false, false));
+    }
+
+    #[test]
+    fn a_short_squeeze_is_a_tap() {
+        let out = run(&[(0, [false, true]), (80, [false, false]), (150, [false, false]), (260, [false, false])]);
+        assert_eq!(out[0], (false, false, false));
+        assert_eq!(out[1], (false, true, false));
+        assert_eq!(out[2], (false, true, false));
+        assert_eq!(out[3], (false, false, false));
+    }
+
+    #[test]
+    fn hand_steps_wrap_and_are_limited() {
+        let at = Instant::now();
+        let hand = |yaw: f32, pitch: f32| Hand { yaw, pitch, at };
+        let step = hand_step(hand(3.1, 0.0), hand(-3.1, 0.05));
+        assert!((step[0] - (std::f32::consts::TAU - 6.2)).abs() < 1e-4 && (step[1] - 0.05).abs() < 1e-6);
+        assert_eq!(hand_step(hand(0.0, 0.0), hand(1.0, -1.0)), [0.25, -0.25]);
     }
 
     #[test]
