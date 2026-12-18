@@ -758,7 +758,19 @@ static HEAD: Mutex<Option<Head>> = Mutex::new(None);
 
 fn headlook() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(env_on("LARP_VR_HEADLOOK")))
+    ON.get_or_init(|| AtomicBool::new(env_on("LARP_VR_HEADLOOK") || aim_mode() || env_is("LARP_VR_HEADLOOK", "free")))
+}
+
+fn env_is(name: &str, value: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim().eq_ignore_ascii_case(value))
+}
+
+/// `LARP_VR_HEADLOOK=aim`: the head turns the title's aim (the first way
+/// it was done). Otherwise the head turns only the camera the title draws
+/// with ([`head_view`]), and the aim stays with the stick and the mouse.
+fn aim_mode() -> bool {
+    static AIM: OnceLock<bool> = OnceLock::new();
+    *AIM.get_or_init(|| env_is("LARP_VR_HEADLOOK", "aim"))
 }
 
 fn head_now() -> Option<Head> {
@@ -790,6 +802,8 @@ struct Look {
     last: Option<Head>,
     /// The head's heading at each of the last runs, and the turn given there.
     ticks: VecDeque<(f32, f32)>,
+    /// Free look: the head's heading that looks along the title's aim.
+    forward: f32,
     cam: Option<Cam>,
     /// Cameras by the list their dispatch was recorded on, until it is submitted.
     pending: Vec<(usize, Cam)>,
@@ -815,6 +829,7 @@ struct Look {
 static LOOK: Mutex<Look> = Mutex::new(Look {
     last: None,
     ticks: VecDeque::new(),
+    forward: 0.0,
     cam: None,
     pending: Vec::new(),
     submitted: None,
@@ -840,7 +855,7 @@ fn lag_fixed() -> Option<usize> {
 /// pitch up is up), once for each run. `None` when head-look is off or
 /// there is no head. Called by `larp_hle::mouselook` on the title's thread.
 pub fn head_turn() -> Option<[f32; 2]> {
-    if !enabled() {
+    if !enabled() || !aim_mode() {
         return None;
     }
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -878,7 +893,7 @@ pub fn head_turn() -> Option<[f32; 2]> {
 /// The title holds the camera at this run of its look (a cutscene, a
 /// minigame): nothing was given, and the next turn starts afresh.
 pub fn head_idle() {
-    if enabled() {
+    if enabled() && aim_mode() {
         LOOK.lock().unwrap_or_else(|e| e.into_inner()).last = None;
     }
 }
@@ -1032,4 +1047,36 @@ pub(crate) fn discard(list: usize) {
     }
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     look.pending.retain(|(k, _)| *k != list);
+}
+
+/// Free look: how far the camera the title is about to publish is to be
+/// turned from its aim, as (heading, pitch) in radians (heading up is to
+/// the left, about the world's up; pitch up is up, about the camera's
+/// right). The head's heading when free look starts (or starts again
+/// after F11, a cutscene) is the one that looks along the aim. `None`
+/// when free look is off or there is no head. Called by `apps/larp` on
+/// the title's camera thread, once for each camera published.
+pub fn head_view() -> Option<[f32; 2]> {
+    if !enabled() || aim_mode() {
+        return None;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let head = if headlook().load(Ordering::Acquire) { head_now() } else { None };
+    let Some(head) = head else {
+        look.last = None;
+        return None;
+    };
+    let turned = match look.last {
+        Some(last) if last.at.elapsed().as_millis() < 300 => wrap(head.yaw - last.yaw),
+        _ => {
+            look.forward = head.yaw;
+            0.0
+        }
+    };
+    look.last = Some(Head { at: Instant::now(), ..head });
+    if look.ticks.len() >= 16 {
+        look.ticks.pop_front();
+    }
+    look.ticks.push_back((head.yaw, turned));
+    Some([wrap(head.yaw - look.forward), head.pitch])
 }
