@@ -16394,6 +16394,11 @@ impl Host {
         }
     }
 
+    /// The graphics queue (VR in our fork: the queue the OpenXR session was made with).
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
+    }
+
     /// Graphics queue timestamp frequency in Hz for GPU timing passes (`framewarp`).
     pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
         // SAFETY: live graphics command queue.

@@ -225,6 +225,12 @@ fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
+    // VR (our fork): only FSR's pictures pass through the layer's own
+    // presents ([`Presenting::show`]), where the headset copy is made; DLSS
+    // and XeSS generate inside their own swap chains, out of its reach.
+    if crate::vr::enabled() {
+        return Generator::Fsr;
+    }
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
@@ -274,7 +280,7 @@ pub fn ask_generator(which: Option<u32>) {
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
 /// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
-    if ASKED_GENERATOR.load(Relaxed) != 3 {
+    if ASKED_GENERATOR.load(Relaxed) != 3 || crate::vr::enabled() {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
@@ -310,7 +316,7 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
-    if ASKED_GENERATOR.load(Relaxed) == 3 {
+    if ASKED_GENERATOR.load(Relaxed) == 3 && !crate::vr::enabled() {
         return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
     }
     let (generator, most) = match offered() {
@@ -357,7 +363,8 @@ fn asked() -> u32 {
 /// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
 /// own generators never stand in for it.
 fn wanted() -> (Generator, u32) {
-    if ASKED_GENERATOR.load(Relaxed) == 3 {
+    // (VR, our fork: XeSS's swap chain is not made, and FSR stands in: [`chosen`].)
+    if ASKED_GENERATOR.load(Relaxed) == 3 && !crate::vr::enabled() {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
@@ -1310,6 +1317,7 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let mut vr_taken = None;
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1340,9 +1348,20 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
+                // VR (our fork): every picture shown here, the generated ones
+                // included, also goes to the headset's screen (`crate::vr`).
+                if crate::vr::enabled() {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    vr_taken = crate::vr::record(&host.device, host.graphics_queue(), list, &back, size, format);
+                }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
+        // The list is on the graphics queue (or did not run): the headset's
+        // image goes back to its runtime either way.
+        if let Some(taken) = vr_taken {
+            if ran { taken.release() } else { taken.discard() }
+        }
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
