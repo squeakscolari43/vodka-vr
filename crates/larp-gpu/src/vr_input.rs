@@ -153,11 +153,29 @@ fn wrap(a: f32) -> f32 {
 /// the left, pitch up is up), once for each run. `None` when arm aiming is
 /// off, the controller is not tracked, or (`LARP_VR_HAND_AIM=lt`) the left
 /// trigger is not held; after a gap of 300 ms the first turn is nothing.
-pub fn hand_turn(forward: f32) -> Option<[f32; 2]> {
+///
+/// `aim_pitch`: the pitch the title's aim has now (the camera's, before
+/// free look turns it), for `LARP_VR_HAND_PITCH_PULL=1`.
+pub fn hand_turn(forward: f32, aim_pitch: f32) -> Option<[f32; 2]> {
     if hand_aim() == HandAim::Off {
         return None;
     }
-    let hand = (*HAND.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250)?;
+    let hand = (*HAND.lock().unwrap_or_else(|e| e.into_inner())).filter(|h| h.at.elapsed().as_millis() < 250);
+    let Some(hand) = hand else {
+        // `lt` mode with the trigger up: the aim goes back to along the body (slowly; the view
+        // does not move, the turn given is taken off it), so walking is where the head set out
+        // facing and not where the arm last aimed. Not when tracking is lost: then it waits.
+        if HAND_RESTING.load(Ordering::Acquire) {
+            let mut given = HAND_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+            let turn = (-given[0]).clamp(-0.04, 0.04);
+            if turn.abs() < 1e-4 {
+                return None;
+            }
+            given[0] = wrap(given[0] + turn);
+            return Some([turn, 0.0]);
+        }
+        return None;
+    };
     // Lead's change: the aim goes to where the arm points, not by the arm's turns alone.
     // What the look has been given so far is brought to the arm's own heading (from
     // `forward`, the room heading that looks along the body) and pitch, a quarter of a
@@ -166,8 +184,26 @@ pub fn hand_turn(forward: f32) -> Option<[f32; 2]> {
     let want = [wrap(hand.yaw - forward), hand.pitch.clamp(-1.3, 1.3)];
     let turn = [wrap(want[0] - given[0]).clamp(-0.25, 0.25), (want[1] - given[1]).clamp(-0.25, 0.25)];
     *given = [wrap(given[0] + turn[0]), given[1] + turn[1]];
-    Some(turn)
+    // What was given is not always what the title took: it limits the pitch, recoil and the
+    // stick's own up and down move it too, and the gun then sits above or below the arm for
+    // good. With LARP_VR_HAND_PITCH_PULL=1 the aim's real pitch is pulled to the arm's, slowly
+    // and only while the arm is nearly still (the pitch seen is a tick old). Off until a run
+    // has shown that `aim_pitch` is up-positive from the horizon like the arm's.
+    let pull = if pitch_pull() && turn[1].abs() < 0.005 && aim_pitch.is_finite() {
+        ((hand.pitch - aim_pitch) * 0.05).clamp(-0.01, 0.01)
+    } else {
+        0.0
+    };
+    Some([turn[0], turn[1] + pull])
 }
+
+fn pitch_pull() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_VR_HAND_PITCH_PULL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+}
+
+/// `lt` mode and the left trigger is up (the arm is not followed by choice, not for lack of tracking).
+static HAND_RESTING: AtomicBool = AtomicBool::new(false);
 
 /// One run's turn from `was` to `now`: a quarter of a radian at most (a
 /// faster jump is the tracking, not the arm).
@@ -195,8 +231,9 @@ pub fn hand_given() -> [f32; 2] {
 struct Grip {
     /// Squeezed (with hysteresis), and since when.
     down: Option<Instant>,
-    /// It is its button (LB / RB) for this squeeze.
+    /// It is its button (LB / RB) for this squeeze, and since when.
     button: bool,
+    button_since: Option<Instant>,
     /// A short squeeze let go: its button until then.
     tap_until: Option<Instant>,
 }
@@ -217,6 +254,13 @@ fn grips(state: &mut [Grip; 2], shift: &mut bool, squeezed: [bool; 2], now: Inst
                 if !state[hand].button && !*shift && now.duration_since(since) < GRIP_ALONE {
                     state[hand].tap_until = Some(now + GRIP_TAP);
                 }
+                // Its button for a moment only (let go just past GRIP_ALONE): kept up to a tap's length.
+                if let (true, Some(from)) = (state[hand].button, state[hand].button_since)
+                    && now.duration_since(from) < GRIP_TAP
+                {
+                    state[hand].tap_until = Some(from + GRIP_TAP);
+                }
+                state[hand].button_since = None;
                 state[hand].down = None;
                 state[hand].button = false;
             }
@@ -237,8 +281,9 @@ fn grips(state: &mut [Grip; 2], shift: &mut bool, squeezed: [bool; 2], now: Inst
     }
     let mut out = [false; 2];
     for hand in 0..2 {
-        if !*shift && let Some(since) = state[hand].down && now.duration_since(since) >= GRIP_ALONE {
+        if !*shift && let Some(since) = state[hand].down && now.duration_since(since) >= GRIP_ALONE && !state[hand].button {
             state[hand].button = true;
+            state[hand].button_since = Some(now);
         }
         if state[hand].tap_until.is_some_and(|until| now >= until) {
             state[hand].tap_until = None;
@@ -411,6 +456,7 @@ impl Input {
                 self.grip_buttons = [Grip::default(); 2];
                 self.shift = false;
                 *HAND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                HAND_RESTING.store(false, Ordering::Release);
             }
         }
     }
@@ -457,6 +503,7 @@ impl Input {
         if !active {
             *PAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *HAND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            HAND_RESTING.store(false, Ordering::Release);
             self.last = None;
             return Ok(());
         }
@@ -524,6 +571,7 @@ impl Input {
     fn locate(&mut self, room: &xr::Space, time: xr::Time, left_trigger: f32) {
         let Some((_, space)) = &self.aim else { return };
         let wanted = hand_aim() == HandAim::Always || left_trigger > 0.2;
+        HAND_RESTING.store(!wanted, Ordering::Release);
         let hand = if wanted {
             space.locate(room, time).ok().filter(|at| {
                 at.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::ORIENTATION_TRACKED)
@@ -677,7 +725,7 @@ mod tests {
 
     #[test]
     fn a_grip_alone_is_its_button_and_the_other_grip_does_not_cut_it() {
-        let out = run(&[(0, [true, false]), (100, [true, false]), (160, [true, false]), (500, [true, true]), (900, [true, true]), (1000, [false, true]), (1010, [false, false])]);
+        let out = run(&[(0, [true, false]), (100, [true, false]), (160, [true, false]), (500, [true, true]), (700, [true, true]), (1000, [false, true]), (1010, [false, false])]);
         assert_eq!(out[0], (false, false, false));
         assert_eq!(out[1], (false, false, false));
         assert_eq!(out[2], (true, false, false));
@@ -697,6 +745,16 @@ mod tests {
         assert_eq!(out[4], (false, false, true));
         assert_eq!(out[5], (false, false, false));
         assert_eq!(out[7], (true, false, false));
+    }
+
+    #[test]
+    fn a_button_let_go_at_once_still_lasts_a_tap() {
+        // Down 170 ms: its button from 160 (the first frame past 150), let go at 170.
+        let out = run(&[(0, [false, true]), (160, [false, true]), (170, [false, false]), (270, [false, false]), (290, [false, false])]);
+        assert_eq!(out[1], (false, true, false));
+        assert_eq!(out[2], (false, true, false));
+        assert_eq!(out[3], (false, true, false));
+        assert_eq!(out[4], (false, false, false));
     }
 
     #[test]
