@@ -797,9 +797,11 @@ pub(crate) fn record(
         }
     };
     if let Err(e) = s.swapchain.wait_image(xr::Duration::from_nanos(100_000_000)) {
-        // An acquired image must still be released; this one shows what it held.
-        tracing::debug!(error = %e, "vr: swapchain image not ready in time");
-        let _ = s.swapchain.release_image();
+        // The wait failed: the image may not be released (the openxr crate asserts a wait came
+        // first), so this swapchain is given up and the next present makes a new one.
+        tracing::warn!(error = %e, "vr: swapchain image wait failed, the headset screen is made again");
+        vr.shown.store(false, Ordering::Release);
+        *guard = None;
         return None;
     }
     if index >= s.images.len() {
@@ -932,6 +934,8 @@ struct Cam {
     aspect: f32,
     /// The head's heading at the run of the look this frame came from.
     head_yaw: Option<f32>,
+    /// Free look: the head's pitch at that tick (the picture sits there, not at the camera's pitch).
+    head_pitch: Option<f32>,
     at: Instant,
 }
 
@@ -944,6 +948,8 @@ struct Look {
     ticks: VecDeque<(f32, f32)>,
     /// Free look: the head's heading that looks along the title's aim.
     forward: f32,
+    /// Free look: the head's pitch at each tick of `ticks`.
+    pitches: VecDeque<f32>,
     cam: Option<Cam>,
     /// Cameras by the list their dispatch was recorded on, until it is submitted.
     pending: Vec<(usize, Cam)>,
@@ -969,6 +975,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     last: None,
     ticks: VecDeque::new(),
     forward: 0.0,
+    pitches: VecDeque::new(),
     cam: None,
     pending: Vec::new(),
     submitted: None,
@@ -1075,7 +1082,8 @@ pub(crate) fn note_camera(list: usize, camera: Option<crate::dlssfg::Camera>) {
     let lag = lag_fixed().unwrap_or(look.lag);
     let n = look.ticks.len();
     let head_yaw = (n > lag && look.last.is_some()).then(|| look.ticks[n - 1 - lag].0);
-    let cam = Cam { yaw, pitch, fov: c.fov_degrees.to_radians(), aspect: c.aspect, head_yaw, at: Instant::now() };
+    let head_pitch = (head_yaw.is_some() && look.pitches.len() == n).then(|| look.pitches[n - 1 - lag]);
+    let cam = Cam { yaw, pitch, fov: c.fov_degrees.to_radians(), aspect: c.aspect, head_yaw, head_pitch, at: Instant::now() };
     look.cam = Some(cam);
     // The camera waits with its list: the title records the next frame while this one is still to be shown.
     if list != 0 {
@@ -1147,6 +1155,10 @@ fn midway(before: Option<Cam>, cam: Cam) -> Cam {
     Cam {
         head_yaw: Some(wrap(from + turn * 0.5)),
         pitch: (b.pitch + cam.pitch) * 0.5,
+        head_pitch: match (b.head_pitch, cam.head_pitch) {
+            (Some(x), Some(y)) => Some((x + y) * 0.5),
+            _ => cam.head_pitch,
+        },
         fov: (b.fov + cam.fov) * 0.5,
         ..cam
     }
@@ -1169,7 +1181,7 @@ fn place_now(picture: Picture) -> Place {
         && let Some(yaw) = cam.head_yaw
     {
         look.driving = true;
-        return Place::World { yaw, pitch: cam.pitch, fov: cam.fov, aspect: cam.aspect };
+        return Place::World { yaw, pitch: cam.head_pitch.unwrap_or(cam.pitch), fov: cam.fov, aspect: cam.aspect };
     }
     if look.driving || !look.screen_set() {
         // Head-look ends (or has not begun): the flat screen, in front of the head as it is now.
@@ -1245,6 +1257,10 @@ pub fn head_view() -> Option<[f32; 2]> {
         look.ticks.pop_front();
     }
     look.ticks.push_back((head.yaw, turned));
+    while look.pitches.len() >= look.ticks.len() {
+        look.pitches.pop_front();
+    }
+    look.pitches.push_back(head.pitch);
     Some([wrap(head.yaw - look.forward), head.pitch])
 }
 

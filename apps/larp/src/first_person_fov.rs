@@ -189,9 +189,6 @@ unsafe fn vr_free_look(base: usize, frame: usize) {
     if !gameplay {
         return;
     }
-    let Some([heading, pitch]) = larp_hle::vr::head_view() else {
-        return;
-    };
     // SAFETY: the frame's first 0x40 bytes, private to the caller's stack.
     let rows = unsafe { &mut *(frame as *mut [[f32; 4]; 4]) };
     let axis = |i: usize| [rows[i][0], rows[i][1], rows[i][2]];
@@ -201,13 +198,21 @@ unsafe fn vr_free_look(base: usize, frame: usize) {
         && dot(r, a).abs() < 0.02
         && dot(a, b).abs() < 0.02
         && dot(b, r).abs() < 0.02;
+    if !sound {
+        // Not the layout this was written for: nothing is turned, and the head is not counted as followed.
+        static ONCE: AtomicUsize = AtomicUsize::new(0);
+        if ONCE.fetch_add(1, Ordering::Relaxed) < 3 {
+            tracing::warn!(rows = ?rows, "vr: free look, the camera frame is not three unit axes; left alone");
+        }
+        return;
+    }
+    let Some([heading, pitch]) = larp_hle::vr::head_view() else {
+        return;
+    };
     static SAID: AtomicUsize = AtomicUsize::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed);
     if n < 3 || n.is_multiple_of(600) {
         tracing::info!(sound, heading, pitch, rows = ?rows, "vr: free look, the camera frame before the head's turn");
-    }
-    if !sound {
-        return;
     }
     const UP: [f32; 3] = [0.0, 0.0, 1.0];
     for (i, v) in [(0, r), (1, turned(a, r, pitch)), (2, turned(b, r, pitch))] {
