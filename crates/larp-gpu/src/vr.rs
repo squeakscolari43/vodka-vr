@@ -1931,3 +1931,34 @@ pub(crate) fn record_eyes(
 }
 
 static HAD_DEPTH: AtomicBool = AtomicBool::new(false);
+
+/// Free look: where the title's HUD (its crosshair above all) belongs in the
+/// picture now shown, as a shift from the centre in half-pictures (right
+/// and down are positive). The title draws the HUD about the centre of its
+/// picture, which is where the aim points only while the head looks along
+/// it; turned away, the HUD goes with the aim. `None` when free look is
+/// off, `LARP_VR_HUD_FOLLOWS_AIM=0`, or there is no camera to go by.
+pub(crate) fn hud_shift() -> Option<[f32; 2]> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !enabled() || aim_mode() || !*ON.get_or_init(|| !["0", "off", "false", "no"].iter().any(|v| env_is("LARP_VR_HUD_FOLLOWS_AIM", v))) {
+        return None;
+    }
+    let look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if !look.driving {
+        return None;
+    }
+    let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400)?;
+    let heading = wrap(cam.head_yaw? - look.forward);
+    let pitch = cam.head_pitch?;
+    if heading.abs() > 1.4 || pitch.abs() > 1.4 {
+        // Looking away from the aim altogether: the HUD is out of the picture.
+        return Some([4.0, 0.0]);
+    }
+    let half_v = (cam.fov * 0.5).tan();
+    let half_h = half_v * cam.aspect;
+    if !(half_v.is_finite() && half_v > 0.01 && half_h.is_finite() && half_h > 0.01) {
+        return None;
+    }
+    // The head turned left puts the aim to the right; the head up puts it below.
+    Some([heading.tan() / half_h, pitch.tan() / (heading.cos() * half_v)])
+}

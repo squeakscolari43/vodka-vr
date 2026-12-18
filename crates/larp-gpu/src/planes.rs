@@ -285,9 +285,12 @@ pub(crate) fn record(
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
+        // VR free look (our fork): a plane blended over the scene is the title's HUD; it goes
+        // with the aim, away from the picture's centre, while the head looks elsewhere.
+        let shift = if blend { crate::vr::hud_shift().unwrap_or([0.0; 2]) } else { [0.0; 2] };
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
+            TopLeftX: (shift[0] * size[0] as f32 * 0.5).clamp(-32000.0, 32000.0),
+            TopLeftY: (shift[1] * size[1] as f32 * 0.5).clamp(-32000.0, 32000.0),
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
