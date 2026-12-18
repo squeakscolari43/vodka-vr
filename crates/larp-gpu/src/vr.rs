@@ -1450,7 +1450,9 @@ pub fn head_view() -> Option<[f32; 2]> {
         look.pitches.pop_front();
     }
     look.pitches.push_back(head.pitch);
-    Some([wrap(head.yaw - look.forward), head.pitch])
+    // Arm aiming turns the aim, and the camera with it: that turn is taken off, so the view stays the head's.
+    let arm = crate::vr_input::hand_given();
+    Some([wrap(head.yaw - look.forward - arm[0]), head.pitch - arm[1]])
 }
 
 // ---------------------------------------------------------------------------
@@ -1985,8 +1987,9 @@ pub(crate) fn hud_shift() -> Option<[f32; 2]> {
         return None;
     }
     let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400)?;
-    let heading = wrap(cam.head_yaw? - look.forward);
-    let pitch = cam.head_pitch?;
+    let arm = crate::vr_input::hand_given();
+    let heading = wrap(cam.head_yaw? - look.forward - arm[0]);
+    let pitch = cam.head_pitch? - arm[1];
     if heading.abs() > 1.4 || pitch.abs() > 1.4 {
         // Looking away from the aim altogether: the HUD is out of the picture.
         return Some([4.0, 0.0]);
