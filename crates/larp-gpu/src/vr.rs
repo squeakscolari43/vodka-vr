@@ -1448,11 +1448,18 @@ pub(crate) fn record_eyes(
     }
     let e = guard.as_mut()?;
     // The frame's depth and camera, if the upscaler had them.
-    let inputs = crate::dlssfg::peek_for_vr();
+    let (inputs, mut why) = match crate::dlssfg::peek_for_vr() {
+        Ok(i) => (Some(i), ""),
+        Err(why) => (None, why),
+    };
     let depth = inputs.as_ref().and_then(|i| {
         // SAFETY: a live resource.
         let desc = unsafe { i.depth.GetDesc() };
-        let viewed = depth_view_format(desc.Format)?;
+        let Some(viewed) = depth_view_format(desc.Format) else {
+            why = "the depth copy's format cannot be read by a shader";
+            tracing::debug!(format = desc.Format.0, "vr: depth format");
+            return None;
+        };
         let slot = SLOT_DEPTH + e.next_depth;
         e.next_depth = (e.next_depth + 1) % DEPTH_RING;
         // SAFETY: a slot of our heap no list in flight still reads (a ring of 16 presents).
@@ -1485,9 +1492,17 @@ pub(crate) fn record_eyes(
         (false, _) => 1.0 / (convergence * scale.max(1e-3)),
     };
     let half = ipd_metres(Some(&vr)) * 0.5 * scale;
+    // As `dlssfg::View::of`: depth d = a + b / z over the camera's -z, either way round.
     let terms = depth.as_ref().map(|(i, _)| {
-        let v = &i.view;
-        (v.to_clip[0][0] as f32, v.to_clip[2][2] as f32, v.to_clip[3][2] as f32, [i.render[0] as f32, i.render[1] as f32])
+        let (near, far) = (i.near, i.far);
+        let aspect = i.render[0] as f32 / i.render[1] as f32;
+        let sx = 1.0 / ((i.fov * 0.5).tan() * aspect);
+        let (a, b) = if i.depth_inverted {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        (sx, a, b, [i.render[0] as f32, i.render[1] as f32])
     });
     // SAFETY: an open list; our heaps, pipeline and live resources; states restored.
     unsafe {
@@ -1559,7 +1574,13 @@ pub(crate) fn record_eyes(
     }
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) || (depth.is_some() != HAD_DEPTH.swap(depth.is_some(), Ordering::Relaxed)) {
-        tracing::info!(depth = depth.is_some(), ipd = ipd_metres(Some(&vr)), "vr: stereo eyes {}", if depth.is_some() { "from depth" } else { "flat (no depth this frame)" });
+        match (&depth, terms) {
+            (Some((i, _)), Some((sx, a, b, _))) => tracing::info!(
+                ipd = ipd_metres(Some(&vr)), near = i.near, far = i.far, fov_deg = i.fov.to_degrees(), inverted = i.depth_inverted,
+                render = ?i.render, sx, a, b, inv_convergence, max_shift, "vr: stereo eyes from depth"
+            ),
+            _ => tracing::info!(why, "vr: stereo eyes flat (no depth this frame)"),
+        }
     }
     FRESH.store(true, Ordering::Release);
     let hold: Box<dyn std::any::Any + Send> = Box::new((e.scene.clone(), e.eyes.clone(), inputs.map(|i| i.hold)));
