@@ -647,6 +647,7 @@ pub(crate) fn record(
     back: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
+    picture: Picture,
 ) -> Option<Taken> {
     if !enabled() {
         return None;
@@ -725,7 +726,7 @@ pub(crate) fn record(
         barrier(list, &s.mirror, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     }
     drop(guard);
-    let place = place_now();
+    let place = place_now(picture);
     Some(Taken { vr, place })
 }
 
@@ -796,6 +797,8 @@ struct Look {
     /// The camera of the last list submitted, until its present; and the one last placed.
     submitted: Option<Cam>,
     placed: Option<Cam>,
+    /// The camera of the frame before the one last placed (frame generation's pictures sit between the two).
+    before: Option<Cam>,
     /// Squared misfit of the camera's turn against the turn given 0..4 runs back.
     misfit: [f32; LAGS],
     moved: f32,
@@ -816,6 +819,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     pending: Vec::new(),
     submitted: None,
     placed: None,
+    before: None,
     misfit: [0.0; LAGS],
     moved: 0.0,
     agree: 0.0,
@@ -950,15 +954,63 @@ pub(crate) fn wants_camera() -> bool {
     enabled()
 }
 
+/// Which of a frame's pictures is shown: frame generation (`crate::dlssfg`,
+/// FSR's) shows more than one to each of the title's frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Picture {
+    /// The title's frame, presented the plain way.
+    Whole,
+    /// A generated picture, between the frame before and this one.
+    Generated,
+    /// The title's own frame, shown after the pictures generated before it.
+    Kept,
+}
+
+/// Frame generation takes up one of the title's frames ([`Picture::Generated`]
+/// and [`Picture::Kept`] are of it from here on): its camera is the one of
+/// the dispatch submitted since the last, and the one before is kept for
+/// the pictures between the two.
+pub(crate) fn frame_begins() {
+    if !enabled() {
+        return;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cam) = look.submitted.take() {
+        look.before = look.placed.replace(cam);
+    }
+}
+
+/// Midway between two frames' cameras, for the picture generated between
+/// them; the later one's where the two are not of one continuous look (a
+/// cut, a gap, no head for either).
+fn midway(before: Option<Cam>, cam: Cam) -> Cam {
+    let Some(b) = before else { return cam };
+    let (Some(from), Some(to)) = (b.head_yaw, cam.head_yaw) else { return cam };
+    let turn = wrap(to - from);
+    if cam.at.duration_since(b.at).as_millis() > 150 || turn.abs() > 0.5 || (cam.pitch - b.pitch).abs() > 0.5 {
+        return cam;
+    }
+    Cam {
+        head_yaw: Some(wrap(from + turn * 0.5)),
+        pitch: (b.pitch + cam.pitch) * 0.5,
+        fov: (b.fov + cam.fov) * 0.5,
+        ..cam
+    }
+}
+
 /// Where the picture being presented now sits.
-fn place_now() -> Place {
+fn place_now(picture: Picture) -> Place {
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     let driven = look.last.is_some_and(|h| h.at.elapsed().as_millis() < 300);
     // This picture's own camera: the one of the dispatch submitted since the last present, else the last placed.
-    if let Some(cam) = look.submitted.take() {
-        look.placed = Some(cam);
+    // (With frame generation [`frame_begins`] took it already.)
+    if picture == Picture::Whole
+        && let Some(cam) = look.submitted.take()
+    {
+        look.before = look.placed.replace(cam);
     }
     let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400);
+    let cam = if picture == Picture::Generated { cam.map(|c| midway(look.before, c)) } else { cam };
     if let (true, Some(cam)) = (driven, cam)
         && let Some(yaw) = cam.head_yaw
     {
