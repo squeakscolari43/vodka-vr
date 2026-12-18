@@ -622,9 +622,13 @@ pub const SETTINGS: &[Setting] = &[
             90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
             100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
             110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+            // VR fork: on to 150, about where the title's 130 vertical limit falls at 16:9.
+            121, 122, 123, 124, 125, 126, 127, 128, 129, 130,
+            131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+            141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
         ],
         when: When::Now,
-        env: None,
+        env: Some("LARP_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "vignette",
@@ -717,7 +721,7 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
-        env: None,
+        env: Some("LARP_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "taa",
