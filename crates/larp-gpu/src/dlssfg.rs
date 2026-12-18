@@ -1034,21 +1034,47 @@ fn keep_for_vr(inputs: Option<&Inputs>) {
     });
 }
 
-/// The last submitted depth and its projection, read and left in place (for
-/// Frame Warp or a generator at the same present); after FSR's generator
-/// took them, what it took. The error says why not.
-pub(crate) fn peek_for_vr() -> Result<VrInputs, &'static str> {
-    let kept = match held(&SUBMITTED).as_ref() {
-        Some(None) => return Err("the upscaler dispatch or its depth copy was missed"),
-        Some(Some(i)) => VrKept {
-            copies: i.copies.clone(),
-            render: i.render,
-            planes: i.planes,
-            fov: i.fov,
-            depth_inverted: i.depth_inverted,
-            serial: VR_SERIAL.load(Relaxed),
-        },
-        None => held(&VR_KEPT).clone().ok_or("no upscaler dispatch submitted since the last taker")?,
+/// The depth and projection of the frame whose picture is being shown.
+/// `after_generator`: FSR's presents show it, and the frame is the one the
+/// generator took ([`keep_for_vr`]), never a later one already submitted.
+/// Otherwise (the plain present) the dispatch submitted for this present:
+/// left in place for a generator or Frame Warp that takes it at the same
+/// present, and taken where none will, so that its reset is not carried
+/// into every later dispatch. The error says why not.
+pub(crate) fn peek_for_vr(after_generator: bool) -> Result<VrInputs, &'static str> {
+    let kept = if after_generator {
+        held(&VR_KEPT).clone().ok_or("the generator took no upscaler dispatch for this frame")?
+    } else {
+        let taken_later = crate::xefg::presents() || wanted().1 != 0 || generated_each() != 0 || crate::framewarp::active();
+        let mut submitted = held(&SUBMITTED);
+        let now = match submitted.as_ref() {
+            Some(None) => Some(None),
+            Some(Some(i)) => Some(Some(VrKept {
+                copies: i.copies.clone(),
+                render: i.render,
+                planes: i.planes,
+                fov: i.fov,
+                depth_inverted: i.depth_inverted,
+                serial: VR_SERIAL.load(Relaxed),
+            })),
+            None => None,
+        };
+        if now.is_some() && !taken_later {
+            *submitted = None;
+        }
+        drop(submitted);
+        match now {
+            Some(None) => {
+                *held(&VR_KEPT) = None;
+                return Err("the upscaler dispatch or its depth copy was missed");
+            }
+            Some(Some(kept)) => {
+                *held(&VR_KEPT) = Some(kept.clone());
+                kept
+            }
+            // Nothing new (or Frame Warp took it first): the last one seen, which the caller counts as old in time.
+            None => held(&VR_KEPT).clone().ok_or("no upscaler dispatch submitted since the last taker")?,
+        }
     };
     let (near, far) = (kept.planes[0].min(kept.planes[1]), kept.planes[0].max(kept.planes[1]));
     if !(near > 0.0 && far > near && kept.fov > 0.01 && kept.fov < 3.1 && kept.render[0] > 0 && kept.render[1] > 0) {
@@ -1069,7 +1095,10 @@ pub(crate) fn peek_for_vr() -> Result<VrInputs, &'static str> {
 /// Takes the submitted upscaler depth + camera inputs for Reflex 2 Frame Warp
 /// when frame generation is not consuming them.
 pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
-    let i = take_submitted()?;
+    let i = take_submitted();
+    // VR stereo (our fork) reads the same depth after the warp, at the same present.
+    keep_for_vr(i.as_ref());
+    let i = i?;
     let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
     Some(crate::framewarp::WarpFrameInputs {
         depth: i.copies.depth.clone(),
@@ -1426,10 +1455,11 @@ impl Presenting {
                     list.CopyResource(&back, source);
                     // VR stereo (our fork): the two eye pictures of this picture, the generated
                     // ones too (with the frame's depth), from the scene now in `back`.
-                    if crate::vr::stereo() {
+                    // (Not under the F10 panel: it is drawn on the window's picture after this, and the eyes show that one, flat.)
+                    if crate::vr::stereo() && !crate::overlay::shown() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> = pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)).collect();
-                        vr_eyes = crate::vr::record_eyes(host, list, &back, size, format, &planes);
+                        vr_eyes = crate::vr::record_eyes(host, list, &back, size, format, &planes, true);
                     }
                 }
                 if !whole || !pictures.over.is_empty() {

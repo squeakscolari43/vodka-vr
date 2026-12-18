@@ -16291,10 +16291,11 @@ impl Host {
             list.CopyResource(&back, copy_src);
             // VR stereo (our fork, `crate::vr`, `LARP_VR_STEREO=1`): the two eye pictures, from
             // the HUD-less scene now in `back` and its depth, with the planes over each.
-            if crate::vr::stereo() {
+            // (Not under the F10 panel: it is drawn on the window's picture after this, and the eyes show that one, flat.)
+            if crate::vr::stereo() && !crate::overlay::shown() {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> = over.iter().map(|plane| (&plane.0.texture, plane.1)).collect();
-                if let Some(eyes) = crate::vr::record_eyes(self, list, &back, size, format, &planes) {
+                if let Some(eyes) = crate::vr::record_eyes(self, list, &back, size, format, &planes, false) {
                     copy.hold(eyes);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
