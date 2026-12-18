@@ -447,7 +447,8 @@ pub const SETTINGS: &[Setting] = &[
         // every apply.
         target: field(0x660, Kind::U32),
         // vr-perf: 72/90/120 added to test frame rates above the title's 60 (headset rates).
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("72", 72.0), c("90", 90.0), c("120", 120.0)],
+        // vr-fg: 36 and 45 too, halves of the headset rates 72 and 90 (frame generation doubles them).
+        choices: &[c("20", 20.0), c("30", 30.0), c("36", 36.0), c("40", 40.0), c("45", 45.0), c("60", 60.0), c("72", 72.0), c("90", 90.0), c("120", 120.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
