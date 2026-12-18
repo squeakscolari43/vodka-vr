@@ -16346,7 +16346,7 @@ impl Host {
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 }
-                crate::vr::record(&self.device, &self.queues[crate::queues::GRAPHICS], list, &back, size, format)
+                crate::vr::record(&self.device, &self.queues[crate::queues::GRAPHICS], list, &back, size, format, crate::vr::Picture::Whole)
             } else {
                 None
             };
@@ -16402,6 +16402,11 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// The graphics queue (VR in our fork: the queue the OpenXR session was made with).
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
     }
 
     /// Graphics queue timestamp frequency in Hz for GPU timing passes (`framewarp`).

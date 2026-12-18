@@ -153,7 +153,80 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
     }
 }
 
+/// A vector turned about a unit axis by an angle (Rodrigues).
+fn turned(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (s, c) = angle.sin_cos();
+    let cross = [axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0]];
+    let dot = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    std::array::from_fn(|i| v[i] * c + cross[i] * s + axis[i] * dot * (1.0 - c))
+}
+
+/// VR free look (our fork, `larp_gpu::vr::head_view`): the camera about to
+/// be published is turned by the head, so the title draws where the head
+/// looks while its aim, which is not taken from this frame, stays where
+/// the stick put it. The frame begins with the camera's three axes and
+/// its position, four floats each; the first axis is its right (as in the
+/// viewport record). Whatever the order of the other two, turning all
+/// three about the world's up and the last two about the right is the
+/// same rotation. Left alone unless the axes are of length one and at
+/// right angles.
+///
+/// # Safety
+/// `frame` is the caller's camera frame, as checked in [`before_publish`].
+unsafe fn vr_free_look(base: usize, frame: usize) {
+    // SAFETY: as `gameplay_lens`: the selection just committed.
+    let gameplay = unsafe {
+        Selection {
+            gameplay: ((base + GAMEPLAY) as *const usize).read(),
+            director: ((base + DIRECTOR) as *const usize).read(),
+            directors: ((base + DIRECTORS) as *const u32).read(),
+            camera: ((base + CAMERA) as *const usize).read(),
+            cameras: ((base + CAMERAS) as *const u32).read(),
+            class: ((base + CAMERA_CLASS) as *const u32).read(),
+        }
+        .gameplay_only()
+    };
+    if !gameplay {
+        return;
+    }
+    let Some([heading, pitch]) = larp_hle::vr::head_view() else {
+        return;
+    };
+    // SAFETY: the frame's first 0x40 bytes, private to the caller's stack.
+    let rows = unsafe { &mut *(frame as *mut [[f32; 4]; 4]) };
+    let axis = |i: usize| [rows[i][0], rows[i][1], rows[i][2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (r, a, b) = (axis(0), axis(1), axis(2));
+    let sound = [r, a, b].iter().all(|v| v.iter().all(|x| x.is_finite()) && (dot(*v, *v) - 1.0).abs() < 0.02)
+        && dot(r, a).abs() < 0.02
+        && dot(a, b).abs() < 0.02
+        && dot(b, r).abs() < 0.02;
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed);
+    if n < 3 || n.is_multiple_of(600) {
+        tracing::info!(sound, heading, pitch, rows = ?rows, "vr: free look, the camera frame before the head's turn");
+    }
+    if !sound {
+        return;
+    }
+    const UP: [f32; 3] = [0.0, 0.0, 1.0];
+    for (i, v) in [(0, r), (1, turned(a, r, pitch)), (2, turned(b, r, pitch))] {
+        let v = turned(v, UP, heading);
+        rows[i][..3].copy_from_slice(&v);
+    }
+}
+
 unsafe extern "C" fn before_publish(regs: *mut Regs) {
+    {
+        let base = BASE.load(Ordering::Acquire);
+        // SAFETY: callhook stores the original return slot at the end of Regs.
+        let regs = unsafe { &*regs };
+        let caller_sp = std::ptr::addr_of!(regs.ret) as usize + size_of::<u64>();
+        if base != 0 && regs.ret as usize == base + PUBLISH_CALL + 5 && regs.rcx as usize == caller_sp + STACK_FRAME {
+            // SAFETY: the checked publisher call, during the camera update.
+            unsafe { vr_free_look(base, regs.rcx as usize) };
+        }
+    }
     let Some(horizontal) = larp_hle::settings::first_person_fov() else {
         return;
     };

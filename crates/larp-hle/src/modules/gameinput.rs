@@ -39,6 +39,7 @@ pub mod playstation;
 mod ps5_trigger;
 mod taps;
 mod touchpad;
+mod vrpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
@@ -1876,7 +1877,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(vrpad::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

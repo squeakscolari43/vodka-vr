@@ -17,10 +17,14 @@
 //! - `LARP_VR_HEIGHT` metres the screen's centre sits above (+) or below (-)
 //!   the eyes (default 0.0).
 //!
-//! The picture reaches the headset only on the presentation paths that come
-//! through [`crate::host::Host::present`]'s own copy: with DLSS or XeSS frame
-//! generation on, the generator presents and the headset shows nothing (a
-//! warning says so once). Turn frame generation off for the headset.
+//! The picture reaches the headset on the presentation paths that come
+//! through the layer's own copies: [`crate::host::Host::present`]'s, and with
+//! frame generation, FSR's (`crate::dlssfg`, `Presenting::show`), which shows
+//! every picture, the generated ones included, and copies each to the
+//! headset too. With VR on, FSR is the generator whatever is asked (DLSS and
+//! XeSS generate inside their own swap chains, which the headset copy cannot
+//! reach): `LARP_FRAME_GENERATION=2x` gives the headset about twice the
+//! title's frames.
 //!
 //! Head-look (stage 2): with `LARP_VR_HEADLOOK=1` the head's turns go into
 //! the title's look (`larp_hle::mouselook` asks [`head_turn`] at each run of
@@ -113,12 +117,13 @@ fn layer() -> Layer {
 
 /// Said once when frame generation presents and the headset gets nothing.
 pub(crate) fn note_frame_generation() {
-    if !enabled() {
+    // FSR's presents copy to the headset themselves.
+    if !enabled() || crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr) {
         return;
     }
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!("vr: frame generation presents on its own, the headset screen gets no pictures; turn frame generation off for VR");
+        tracing::warn!("vr: a generator other than FSR presents on its own, the headset screen gets no pictures");
     }
 }
 
@@ -337,6 +342,8 @@ fn frames(
     let distance = env_f32("LARP_VR_DISTANCE", 3.0).max(0.3);
     let width_m = env_f32("LARP_VR_WIDTH", 4.0).max(0.1);
     let lift = env_f32("LARP_VR_HEIGHT", 0.0);
+    // The hand controllers as a gamepad (`vr_input.rs`; off unless LARP_VR_CONTROLLERS=1).
+    let mut input = crate::vr_input::Input::new(&instance, &vr.session);
     let mut events = xr::EventDataBuffer::new();
     loop {
         while let Some(event) = instance.poll_event(&mut events)? {
@@ -344,6 +351,9 @@ fn frames(
                 xr::Event::SessionStateChanged(e) => {
                     let state = e.state();
                     tracing::info!(state = ?state, "vr: session state");
+                    if let Some(input) = input.as_mut() {
+                        input.state(state);
+                    }
                     match state {
                         xr::SessionState::READY => {
                             vr.session.begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
@@ -367,6 +377,9 @@ fn frames(
         }
         let frame = waiter.wait()?;
         stream.begin()?;
+        if let Some(input) = input.as_mut() {
+            input.sync(&instance, &vr.session);
+        }
         // The eyes' distance, for stereo.
         if stereo() {
             match vr.session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, frame.predicted_display_time, space) {
@@ -683,6 +696,15 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    /// The list that was to draw into the image did not go to the queue:
+    /// the image goes back to the runtime (it must), uncounted.
+    pub(crate) fn discard(self) {
+        let mut screen = self.vr.screen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = screen.as_mut() {
+            let _ = s.swapchain.release_image();
+        }
+    }
+
     /// The list that draws the picture into the image has gone to the
     /// graphics queue (the one the session was made with): hand the image
     /// to the runtime.
@@ -697,10 +719,31 @@ impl Taken {
                     if n == 1 || n % 3000 == 0 {
                         tracing::info!(pictures = n, "vr: pictures handed to the headset");
                     }
+                    rate(n);
                 }
                 Err(e) => tracing::warn!(error = %e, "vr: swapchain image not released"),
             }
         }
+    }
+}
+
+/// Logs the pictures a second handed to the headset, every 5 seconds
+/// (`n`: handed so far); with frame generation they include the generated ones.
+fn rate(n: u64) {
+    static SINCE: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    match *since {
+        Some((at, from)) => {
+            let secs = now.duration_since(at).as_secs_f64();
+            if secs >= 5.0 {
+                let fps = (n - from) as f64 / secs;
+                let generated = crate::dlssfg::running().map_or("none", |g| g.name());
+                tracing::info!("vr: {fps:.1} pictures a second to the headset (frame generation: {generated})");
+                *since = Some((now, n));
+            }
+        }
+        None => *since = Some((now, n)),
     }
 }
 
@@ -715,6 +758,7 @@ pub(crate) fn record(
     back: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
+    picture: Picture,
 ) -> Option<Taken> {
     if !enabled() {
         return None;
@@ -812,7 +856,7 @@ pub(crate) fn record(
         }
     }
     drop(guard);
-    let place = place_now();
+    let place = place_now(picture);
     Some(Taken { vr, place })
 }
 
@@ -854,7 +898,19 @@ static HEAD: Mutex<Option<Head>> = Mutex::new(None);
 
 fn headlook() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(env_on("LARP_VR_HEADLOOK")))
+    ON.get_or_init(|| AtomicBool::new(env_on("LARP_VR_HEADLOOK") || aim_mode() || env_is("LARP_VR_HEADLOOK", "free")))
+}
+
+fn env_is(name: &str, value: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim().eq_ignore_ascii_case(value))
+}
+
+/// `LARP_VR_HEADLOOK=aim`: the head turns the title's aim (the first way
+/// it was done). Otherwise the head turns only the camera the title draws
+/// with ([`head_view`]), and the aim stays with the stick and the mouse.
+fn aim_mode() -> bool {
+    static AIM: OnceLock<bool> = OnceLock::new();
+    *AIM.get_or_init(|| env_is("LARP_VR_HEADLOOK", "aim"))
 }
 
 fn head_now() -> Option<Head> {
@@ -886,12 +942,16 @@ struct Look {
     last: Option<Head>,
     /// The head's heading at each of the last runs, and the turn given there.
     ticks: VecDeque<(f32, f32)>,
+    /// Free look: the head's heading that looks along the title's aim.
+    forward: f32,
     cam: Option<Cam>,
     /// Cameras by the list their dispatch was recorded on, until it is submitted.
     pending: Vec<(usize, Cam)>,
     /// The camera of the last list submitted, until its present; and the one last placed.
     submitted: Option<Cam>,
     placed: Option<Cam>,
+    /// The camera of the frame before the one last placed (frame generation's pictures sit between the two).
+    before: Option<Cam>,
     /// Squared misfit of the camera's turn against the turn given 0..4 runs back.
     misfit: [f32; LAGS],
     moved: f32,
@@ -908,10 +968,12 @@ struct Look {
 static LOOK: Mutex<Look> = Mutex::new(Look {
     last: None,
     ticks: VecDeque::new(),
+    forward: 0.0,
     cam: None,
     pending: Vec::new(),
     submitted: None,
     placed: None,
+    before: None,
     misfit: [0.0; LAGS],
     moved: 0.0,
     agree: 0.0,
@@ -931,7 +993,7 @@ fn lag_fixed() -> Option<usize> {
 /// pitch up is up), once for each run. `None` when head-look is off or
 /// there is no head. Called by `larp_hle::mouselook` on the title's thread.
 pub fn head_turn() -> Option<[f32; 2]> {
-    if !enabled() {
+    if !enabled() || !aim_mode() {
         return None;
     }
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -969,7 +1031,7 @@ pub fn head_turn() -> Option<[f32; 2]> {
 /// The title holds the camera at this run of its look (a cutscene, a
 /// minigame): nothing was given, and the next turn starts afresh.
 pub fn head_idle() {
-    if enabled() {
+    if enabled() && aim_mode() {
         LOOK.lock().unwrap_or_else(|e| e.into_inner()).last = None;
     }
 }
@@ -1046,15 +1108,63 @@ pub(crate) fn wants_camera() -> bool {
     enabled()
 }
 
+/// Which of a frame's pictures is shown: frame generation (`crate::dlssfg`,
+/// FSR's) shows more than one to each of the title's frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Picture {
+    /// The title's frame, presented the plain way.
+    Whole,
+    /// A generated picture, between the frame before and this one.
+    Generated,
+    /// The title's own frame, shown after the pictures generated before it.
+    Kept,
+}
+
+/// Frame generation takes up one of the title's frames ([`Picture::Generated`]
+/// and [`Picture::Kept`] are of it from here on): its camera is the one of
+/// the dispatch submitted since the last, and the one before is kept for
+/// the pictures between the two.
+pub(crate) fn frame_begins() {
+    if !enabled() {
+        return;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cam) = look.submitted.take() {
+        look.before = look.placed.replace(cam);
+    }
+}
+
+/// Midway between two frames' cameras, for the picture generated between
+/// them; the later one's where the two are not of one continuous look (a
+/// cut, a gap, no head for either).
+fn midway(before: Option<Cam>, cam: Cam) -> Cam {
+    let Some(b) = before else { return cam };
+    let (Some(from), Some(to)) = (b.head_yaw, cam.head_yaw) else { return cam };
+    let turn = wrap(to - from);
+    if cam.at.duration_since(b.at).as_millis() > 150 || turn.abs() > 0.5 || (cam.pitch - b.pitch).abs() > 0.5 {
+        return cam;
+    }
+    Cam {
+        head_yaw: Some(wrap(from + turn * 0.5)),
+        pitch: (b.pitch + cam.pitch) * 0.5,
+        fov: (b.fov + cam.fov) * 0.5,
+        ..cam
+    }
+}
+
 /// Where the picture being presented now sits.
-fn place_now() -> Place {
+fn place_now(picture: Picture) -> Place {
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     let driven = look.last.is_some_and(|h| h.at.elapsed().as_millis() < 300);
     // This picture's own camera: the one of the dispatch submitted since the last present, else the last placed.
-    if let Some(cam) = look.submitted.take() {
-        look.placed = Some(cam);
+    // (With frame generation [`frame_begins`] took it already.)
+    if picture == Picture::Whole
+        && let Some(cam) = look.submitted.take()
+    {
+        look.before = look.placed.replace(cam);
     }
     let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400);
+    let cam = if picture == Picture::Generated { cam.map(|c| midway(look.before, c)) } else { cam };
     if let (true, Some(cam)) = (driven, cam)
         && let Some(yaw) = cam.head_yaw
     {
@@ -1104,6 +1214,38 @@ pub(crate) fn discard(list: usize) {
     }
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     look.pending.retain(|(k, _)| *k != list);
+}
+
+/// Free look: how far the camera the title is about to publish is to be
+/// turned from its aim, as (heading, pitch) in radians (heading up is to
+/// the left, about the world's up; pitch up is up, about the camera's
+/// right). The head's heading when free look starts (or starts again
+/// after F11, a cutscene) is the one that looks along the aim. `None`
+/// when free look is off or there is no head. Called by `apps/larp` on
+/// the title's camera thread, once for each camera published.
+pub fn head_view() -> Option<[f32; 2]> {
+    if !enabled() || aim_mode() {
+        return None;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let head = if headlook().load(Ordering::Acquire) { head_now() } else { None };
+    let Some(head) = head else {
+        look.last = None;
+        return None;
+    };
+    let turned = match look.last {
+        Some(last) if last.at.elapsed().as_millis() < 300 => wrap(head.yaw - last.yaw),
+        _ => {
+            look.forward = head.yaw;
+            0.0
+        }
+    };
+    look.last = Some(Head { at: Instant::now(), ..head });
+    if look.ticks.len() >= 16 {
+        look.ticks.pop_front();
+    }
+    look.ticks.push_back((head.yaw, turned));
+    Some([wrap(head.yaw - look.forward), head.pitch])
 }
 
 // ---------------------------------------------------------------------------
