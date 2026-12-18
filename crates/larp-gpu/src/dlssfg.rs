@@ -706,7 +706,7 @@ fn guide_transitions(
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // VR head-look (our fork) wants the frame's camera whatever generates frames.
     if crate::vr::wants_camera() {
-        crate::vr::note_camera(CAMERA_SOURCE.get().and_then(|read| read()));
+        crate::vr::note_camera(crate::list::submitted_as(title_list) as usize, CAMERA_SOURCE.get().and_then(|read| read()));
     }
     if !wants_inputs() {
         return;

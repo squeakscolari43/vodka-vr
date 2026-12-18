@@ -756,6 +756,11 @@ struct Look {
     /// The head's heading at each of the last runs, and the turn given there.
     ticks: VecDeque<(f32, f32)>,
     cam: Option<Cam>,
+    /// Cameras by the list their dispatch was recorded on, until it is submitted.
+    pending: Vec<(usize, Cam)>,
+    /// The camera of the last list submitted, until its present; and the one last placed.
+    submitted: Option<Cam>,
+    placed: Option<Cam>,
     /// Squared misfit of the camera's turn against the turn given 0..4 runs back.
     misfit: [f32; LAGS],
     moved: f32,
@@ -773,6 +778,9 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     last: None,
     ticks: VecDeque::new(),
     cam: None,
+    pending: Vec::new(),
+    submitted: None,
+    placed: None,
     misfit: [0.0; LAGS],
     moved: 0.0,
     agree: 0.0,
@@ -836,7 +844,7 @@ pub fn head_idle() {
 }
 
 /// The title's camera at an upscaler dispatch, on the thread that records it.
-pub(crate) fn note_camera(camera: Option<crate::dlssfg::Camera>) {
+pub(crate) fn note_camera(list: usize, camera: Option<crate::dlssfg::Camera>) {
     let Some(c) = camera else { return };
     // Rows right, up, back, position; the world's up is +Z, heading 0 looks along +Y.
     let f = [-c.matrix[2][0], -c.matrix[2][1], -c.matrix[2][2]];
@@ -874,7 +882,18 @@ pub(crate) fn note_camera(camera: Option<crate::dlssfg::Camera>) {
     let lag = lag_fixed().unwrap_or(look.lag);
     let n = look.ticks.len();
     let head_yaw = (n > lag && look.last.is_some()).then(|| look.ticks[n - 1 - lag].0);
-    look.cam = Some(Cam { yaw, pitch, fov: c.fov_degrees.to_radians(), aspect: c.aspect, head_yaw, at: Instant::now() });
+    let cam = Cam { yaw, pitch, fov: c.fov_degrees.to_radians(), aspect: c.aspect, head_yaw, at: Instant::now() };
+    look.cam = Some(cam);
+    // The camera waits with its list: the title records the next frame while this one is still to be shown.
+    if list != 0 {
+        look.pending.retain(|(k, _)| *k != list);
+        if look.pending.len() >= 32 {
+            look.pending.remove(0);
+        }
+        look.pending.push((list, cam));
+    } else {
+        look.submitted = Some(cam);
+    }
     if look.last.is_some() && look.said.is_none_or(|t| t.elapsed().as_secs() >= 10) {
         look.said = Some(Instant::now());
         let head_pitch = look.last.map_or(0.0, |h| h.pitch.to_degrees());
@@ -900,7 +919,11 @@ pub(crate) fn wants_camera() -> bool {
 fn place_now() -> Place {
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     let driven = look.last.is_some_and(|h| h.at.elapsed().as_millis() < 300);
-    let cam = look.cam.filter(|c| c.at.elapsed().as_millis() < 300);
+    // This picture's own camera: the one of the dispatch submitted since the last present, else the last placed.
+    if let Some(cam) = look.submitted.take() {
+        look.placed = Some(cam);
+    }
+    let cam = look.placed.filter(|c| c.at.elapsed().as_millis() < 400);
     if let (true, Some(cam)) = (driven, cam)
         && let Some(yaw) = cam.head_yaw
     {
@@ -923,4 +946,31 @@ impl Look {
     fn screen_set(&self) -> bool {
         self.screen_yaw != 0.0 || self.cam.is_none()
     }
+}
+
+/// The title submits these lists on the thread that presents: the camera
+/// recorded with one of them is the next picture's.
+pub(crate) fn submitted(lists: impl Iterator<Item = usize>) {
+    if !enabled() {
+        return;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if look.pending.is_empty() {
+        return;
+    }
+    for list in lists {
+        if let Some(i) = look.pending.iter().position(|(k, _)| *k == list) {
+            let cam = look.pending.remove(i).1;
+            look.submitted = Some(cam);
+        }
+    }
+}
+
+/// A recording that is dropped or reset never reaches [`submitted`].
+pub(crate) fn discard(list: usize) {
+    if !enabled() {
+        return;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    look.pending.retain(|(k, _)| *k != list);
 }
